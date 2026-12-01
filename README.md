@@ -239,9 +239,12 @@ Not done, in the order they have to happen:
    always) and the shadow-map vegetation filter, whose criteria read the fork's argument order and would skip the
    wrong draws. `app/src/cod2_nativo_pendientes.cpp` lists what is still a placeholder.
    [docs/inventario-renderer-nativo.md](docs/inventario-renderer-nativo.md) has the addresses for the rest.
-7. **Run the NRO on the console.** It builds and links, and has never been executed on real hardware: that needs a
-   Switch with homebrew enabled. The SD card layout it expects is `sdmc:/switch/cod2-nx/` (see
-   [docs/building.md](docs/building.md)).
+7. ~~Run the NRO on the console.~~ Done on 2026-12-01 with an NRO built on macOS from the French disc, launched in title
+   mode through a forwarder (39-bit address space): the startup movies play through the native Bink path, the game
+   holds **30 FPS in handheld mode** with the native renderer, and saves are written. The game root (19,340 entries)
+   mounts in **3.4 s**, because `ListFiles` reads folders with `fsDirRead` on the Switch instead of a stat per file
+   (`sdk/src/core/filesystem_posix.cpp`). One stall of 5 s was reported by the watchdog (`[vigilante]`) and the game
+   carried on. The SD card layout is `sdmc:/switch/cod2-nx/` (see [docs/building.md](docs/building.md)).
 8. **Add a Bink path** over FFmpeg for the cutscenes, and the matching FFmpeg decoders
    (`sdk/thirdparty/FFmpeg/config_cod2_wmv3.h` is still a WMV3 configuration). The game already plays its movies
    through its own Bink player, so this is for replacing that path, not for unblocking the menu.
