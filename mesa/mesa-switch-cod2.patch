@@ -19,12 +19,13 @@ diff --git a/build-switch.sh b/build-switch.sh
 index cc2722d..cc7070f 100755
 --- a/build-switch.sh
 +++ b/build-switch.sh
-@@ -99,7 +99,7 @@ export PATH="/usr/local/libexec:/project/builddir-native/src/compiler/clc:/proje
+@@ -99,7 +99,8 @@ export PATH="/usr/local/libexec:/project/builddir-native/src/compiler/clc:/proje
  cd /project && meson setup builddir-switch --wipe \
      --cross-file switch_cross_file.txt \
      --buildtype=release \
 -    -Doptimization=1 \
 +    -Doptimization=2 \
++    -Dzstd=disabled \
      -Db_lto=false \
      -Db_ndebug=true \
      -Dvulkan-drivers=nouveau \

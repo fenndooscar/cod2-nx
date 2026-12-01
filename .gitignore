@@ -86,3 +86,9 @@ cod2-nx.gpr
 cod2-nx.lock
 cod2-nx.lock~
 switch-logs/
+
+# Shader tools built by shaders/cod2_regenerar_biblioteca.sh on macOS and Linux, where they have no .exe
+/shaders/cod2_hlsl
+/shaders/cod2_empaquetar
+/shaders/cod2_probar_biblioteca
+mesa/sdk
