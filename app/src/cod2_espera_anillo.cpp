@@ -1,34 +1,17 @@
-// cod2 - the game's D3D waits without spinning (native renderer).
+// cod2 - bounded sleeps in Call of Duty 2's D3D polling loop (native renderer).
 //
-// WHY (PC profile of a race)
-//   The "Main XThread" runs at 100 % of a core in a race and 84 % of that is a busy-wait. sub_82597690
-//   (wait for the GPU to read the ring up to the write pointer) calls sub_825A5D18 in a loop, without
-//   sleeping. That function only checks whether the read pointer the GPU reports back ([[device+10384]])
-//   has changed since the last iteration and, if 2 s pass without changes, declares the GPU hung. Seven
-//   other D3D waits also call it. On the console that thread runs at 80 % in a race and takes CPU away
-//   from the PM4 ring thread, which is the one that sets the FPS.
-//
-// WHAT IT DOES
-//   If the read pointer is the same as in the previous iteration, it waits at most
-//   cod2_espera_anillo_max_us for the ring thread to report it again or deliver an interrupt
-//   (ProgresoAnillo), and then calls the original function, which decides as before. It does not change
-//   what the game sees, only when it looks. With bit 0x04 of [device+10433] (GPU already declared hung)
-//   or with Xenos emulation, it does not wait.
-//
-// MEASURED ON THE CONSOLE (race, no overclock)
-//   697 D3D iterations in 10 s, 697 waits, 1414.4 ms asleep and only 123 ended by the ring advancing.
-//   That is: 70 waits/s (2.8 per frame), 5.8 ms per frame with the "Main XThread" stopped, and 82 % use
-//   up the 2 ms timeout. It is not a notification failure: the ring thread runs at 95 % and its batches
-//   are long (3.5 wakeups with data per frame for 23 writes of CP_RB_WPTR), plus 6.8 ms per frame spent
-//   in presentation without advancing the read pointer. It is real backpressure, not a busy-wait.
-//   That is why the timeout is left alone: lowering it only multiplies the wakeups on a 3-core machine
-//   where the ring thread is the bottleneck; raising it saves nothing because the notification already
-//   wakes up the waiter.
-//
-// MIND THE ADDRESSES: the read pointer word is in the physical area (0xE0000000 and above). On PC
-//   the recompiled code adds 0x1000 to it (REX_PHYS_HOST_OFFSET in cod2_pch.h); on the Switch, nothing.
-//   Without that offset an earlier version read another word, never saw the pointer stopped and never
-//   slept once.
+// WHY: sub_820A58E0 and seven other D3D waits repeatedly call sub_820B43A0 without sleeping.
+// DERIVATION: CoD2's cod2_recomp.29.cpp, sub_820B43A0, reads {device, last tick, last read pointer}
+//   from r3. It compares state+8 with [[device+10384]], resets state+4 when that pointer advances,
+//   and keeps the original two-second hang check and recovery. All eight direct callers pass this
+//   same three-word state, on their guest stack (e.g. sub_820A58E0, sub_820A55D0, sub_820A4750).
+// WHAT: if the pointer has not advanced, sleep until ring progress or a bounded timeout, then run
+//   the original poll unchanged. The progress generation is read BEFORE the pointer, so a notification
+//   between the memory check and wait cannot be lost. A hung device and Xenos emulation never sleep here.
+//   sub_820A58E0 is also wrapped to report whole waits, rather than just individual polling iterations.
+// OFF WITHOUT A REBUILD: cod2_espera_anillo_bloqueante = false. The bound remains adjustable with
+//   cod2_espera_anillo_max_us (default 2000). No console FPS improvement is claimed before measurement.
+// VERIFY: python tools/comprobar_espera_anillo.py; PC/Switch builds and runtime wait counters.
 
 #include "cod2_esperas_tiron.h"
 #include "cod2_nativo_sistema.h"
@@ -48,8 +31,7 @@
 #include <string>
 
 REXCVAR_DEFINE_BOOL(cod2_espera_anillo_bloqueante, true, "COD2",
-                    "Renderizador nativo: el D3D del juego duerme mientras espera a que el hilo del anillo "
-                    "avance, en vez de dar vueltas en sub_825A5D18")
+                    "Native renderer: sleep between unchanged CoD2 D3D polls (sub_820B43A0)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(cod2_espera_anillo_max_us, 2000, "COD2",
                      "Renderizador nativo: espera maxima por vuelta de las esperas del D3D del juego, en "
@@ -178,7 +160,7 @@ void Informe() {
  *
  * The code above measures each polling iteration (capped at 2 ms), so a 60 ms block of the game shows up
  * as thirty expired iterations and never as "worst 60 ms". That is why several builds did not show where
- * the game blocks in the corners and the alley. This measures the whole of sub_82597690 ("wait for the
+ * the game blocks in the corners and the alley. This measures the whole of sub_820A58E0 ("wait for the
  * GPU to read the ring up to here", called by the 13 D3D waits, eWaitUntilRenderingDone included) from
  * entry to exit, and breaks it down by return address (who called it).
  *
@@ -253,30 +235,52 @@ void InformeEsperasCompletas() {
                   double(lns) / 1e6, double(lmax) / 1e6, (unsigned long long)llargas);
     por_llamante += buf;
   }
-  REXLOG_INFO("[espera_anillo] esperas COMPLETAS del D3D (sub_82597690) en 10 s: {} en {:.1f} ms, {} de mas "
+  REXLOG_INFO("[espera_anillo] esperas COMPLETAS del D3D (sub_820A58E0) en 10 s: {} en {:.1f} ms, {} de mas "
               "de 8 ms, peor {:.1f} ms; por llamante (lr:n/ms/peor/largas):{}",
               n, double(ns) / 1e6, largas, double(ns_max) / 1e6, por_llamante);
 }
 
 }  // namespace
 
-/*
- * THE TWO HOOKS THAT CONSUME THE WAIT ARE NOT HERE YET.
- *
- * What stood here hooked the previous port's addresses: its D3D ring wait (sub_82597690), which spins
- * until the GPU reports it has read the ring up to the write pointer, and the inner poll that wait loops
- * on (sub_825A5D18). Neither address exists in Call of Duty 2, so keeping them would have been a link
- * error at best and, with the addresses declared in overrides.toml, a strong symbol for a function this
- * game never calls at worst.
- *
- * What has to go here is what the previous port did, and the reason is not about the game: the guest's
- * D3D waits for the ring by polling, and a poll that never sleeps burns a core the ring thread needs. The
- * port replaces the poll with a bounded wait on the progress handshake above, which is complete and is
- * already being driven by the renderer (cod2_nativo_sistema.cpp calls AvisarProgresoAnillo whenever it
- * returns the read pointer or delivers an interrupt). Re-deriving the two addresses from CoD2's own
- * default.xex is what turns the handshake into an actual saving.
- *
- * Until then it is harmless: AvisarProgresoAnillo bumps a counter and takes a lock only when somebody is
- * already waiting, and nobody can be waiting, because EsperarProgresoAnillo has no callers yet. The
- * report below still prints, with zeros.
- */
+// Shared by all eight D3D wait loops; no caller-specific skip conditions are changed.
+REX_EXTERN(__imp__sub_820B43A0);
+REX_HOOK_RAW(sub_820B43A0) {
+  if (cod2::nativo::Activo() && REXCVAR_GET(cod2_espera_anillo_bloqueante)) {
+    const uint32_t progreso = cod2::nativo::ProgresoAnillo();
+    const uint32_t estado = ctx.r3.u32;
+    const uint32_t dispositivo = Leer32(base, estado);
+    if (!(Leer8(base, dispositivo + kOffEstado) & 4)) {
+      const uint32_t lectura = Leer32(base, dispositivo + kOffLecturaDevuelta);
+      const uint64_t vueltas = g_vueltas.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (Leer32(base, lectura) == Leer32(base, estado + 8)) {
+        const auto antes = std::chrono::steady_clock::now();
+        const bool avanzo = cod2::nativo::EsperarProgresoAnillo(
+            progreso, std::chrono::microseconds(REXCVAR_GET(cod2_espera_anillo_max_us)));
+        const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - antes).count());
+        g_esperas.fetch_add(1, std::memory_order_relaxed);
+        if (avanzo) g_avances.fetch_add(1, std::memory_order_relaxed);
+        g_ns_esperando.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t maxima = g_ns_maxima.load(std::memory_order_relaxed);
+        while (ns > maxima && !g_ns_maxima.compare_exchange_weak(maxima, ns, std::memory_order_relaxed)) {}
+        Informe();
+      } else if ((vueltas & 0xFFFF) == 0) {
+        Informe();
+      }
+    }
+  }
+  __imp__sub_820B43A0(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_820A58E0);
+REX_HOOK_RAW(sub_820A58E0) {
+  if (!cod2::nativo::Activo() || !REXCVAR_GET(cod2_espera_anillo_bloqueante)) {
+    __imp__sub_820A58E0(ctx, base);
+    return;
+  }
+  const uint32_t llamante = ctx.lr;
+  const auto antes = std::chrono::steady_clock::now();
+  __imp__sub_820A58E0(ctx, base);
+  AnotarEsperaCompleta(llamante, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - antes).count()));
+}

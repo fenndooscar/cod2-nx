@@ -4,13 +4,12 @@
 // The vertex shader microcode reaches the ring already patched by D3D: reordered fetches, swizzles from
 // the vertex declaration, and outputs the pixel shader does not read nulled out (measured on PC). Looking
 // it up in the library by content is not reliable. The exact identity is on the game thread:
-//   - The shader constructor (sub_8209BD78, one function for both stages) receives the original container
-//     and returns the object: object -> container.
-//   - The draw submission (sub_82368310) reads the bound VS and PS from the device and leaves a record in a
-//     queue, before it writes the DRAW_INDX packet. The ring sink pairs each draw with its record, in the
-//     same order, checking primitive type and count.
-// Both addresses are this game's; the fork's (two constructors, four Draw* entry points) do not exist here.
-// docs/gancho-dibujos-cod2.md is the derivation of the second one.
+//   - The shader constructors (sub_8209BD78 VS, sub_8209B9D0 PS) receive the original container
+//     and return the object: object -> container.
+//   - The indexed writers (sub_820A7228, sub_820A6F30) and BeginVertices (sub_820A6908, movies) read
+//     the bound VS and PS from the device and leave a record before DRAW_INDX. The ring pairs it
+//     by primitive, emitted count and shader coherence.
+// These addresses and device offsets were read from CoD2's generated code.
 
 #pragma once
 
@@ -22,8 +21,8 @@ class ShadersNativos;
 struct EntradaShader;
 
 // Which shape of draw the record describes. The values and their order are the fork's and the ring switches
-// on them; the comments are not. Call of Duty 2 produces only the two indexed shapes, and the record's four
-// words are copied from the arguments of the two functions every draw of every layer ends in - the ring
+// on them; the comments are not. Call of Duty 2 produces indexed draws and BeginVertices (movie strips).
+// For the indexed shapes, the record's four words are copied from the arguments of the ring
 // writers sub_820A7228 (buffers) and sub_820A6F30 (user pointers), see cod2_nativo_ganchos.cpp:
 //
 //   args[0] = the primitive, taken from the writer's r4 (4, kTriangleList - the value the ring will carry,
@@ -31,11 +30,11 @@ struct EntradaShader;
 //   args[1] = first vertex / base vertex    args[2] = index count    args[3] = vertex count
 //
 // args[2] is the one the ring reads as VGT_DRAW_INITIATOR >> 16, for both shapes
-// (cod2_nativo_sistema.cpp, CuentaDelRegistro). The other two are diagnostics. The two enum values that are
-// left over are kept only because the enum is switched on; nothing in this port produces them.
+// (cod2_nativo_sistema.cpp, CuentaDelRegistro). BeginVertices (sub_820A6908) also puts its r5 vertex count
+// in args[2], with args[0] = r4 primitive and args[1] = 0. kVerticesUP is retained for the marker ABI.
 // docs/gancho-dibujos-cod2.md is the specification for the layer above the writers.
 enum class FuncionDibujo : uint8_t {
-  kVertices,      // not produced by this game
+  kVertices,      // BeginVertices: primitive in args[0], vertex count in args[2]
   kIndexados,     // the buffer shape: DrawIndexedPrimitive
   kVerticesUP,    // not produced by this game
   kIndexadosUP,   // the user-pointer shape: DrawIndexedPrimitiveUP
@@ -76,9 +75,9 @@ bool LeerInstantanea(uint64_t secuencia, InstantaneaEspejo& salida);
 /*
  * Phase 2 of the Direct3D-level renderer: FlushState's compound marker. See cod2_d3d_registros_nativo.cpp.
  *
- * FlushState (825A40C0) dumps the dirty registers of the device mirror with ~7 type 0 packets and ~6
- * padding words per draw. With the marker it writes a single type 3 NOP packet with all the segments
- * inside, at the same place in the ring where the packets would have gone:
+ * CoD2's scalar dirty-mask emitter (sub_820B8A78) batches fragmented register runs into one type-3 NOP.
+ * Every run retains its order and exact values; a checked mode keeps the original type-0 packets first.
+ * The marker layout is:
  *
  *   [0] 0xC0001000 | (P - 1) << 16    PM4 type 3, NOP (0x10), P payload words, no predicate
  *   [1] kMarcadorMagia | mode         1 = apply; 2 = check (the type 0 packets of the dump go first)
@@ -88,7 +87,7 @@ bool LeerInstantanea(uint64_t secuencia, InstantaneaEspejo& salida);
  *
  * A NOP without the magic belongs to the game itself and is ignored, as before.
  */
-constexpr uint32_t kMarcadorMagia = 0x4E465300;  // "NFS" and the mode in the low byte (see phase 2b)
+constexpr uint32_t kMarcadorMagia = 0x434F4400;  // "COD" and the mode in the low byte
 constexpr uint32_t kMarcadorAplicar = 1;
 constexpr uint32_t kMarcadorComprobar = 2;
 

@@ -29,7 +29,8 @@
 #
 #     Needs clang++ on PATH, and DXC and spirv-val from the Vulkan SDK (`-VulkanSdk` if it is not at
 #     the default location). Everything it writes is game data and is ignored: `*.bin`, `*.nfsp` and
-#     `assets/` are in `.gitignore`.
+#     `assets/` are in `.gitignore`. The movie shaders are compiled at runtime, not stored in fastfiles:
+#     capture them with cod2_nativo_volcar_shaders and pass that folder as -ShadersDinamicos.
 #
 # Turn it off without a rebuild
 #     There is nothing to turn off: this script is not part of the build. The library is only read by
@@ -44,6 +45,8 @@ param(
     [string]$Salida = "assets/shaders_ff",
     # The extracted game, with its `.ff` fastfiles.
     [string]$GameRoot = "assets/game_root",
+    # Original containers captured by a PC run; empty builds the fastfile-only library.
+    [string]$ShadersDinamicos = "",
     # The Vulkan SDK, for dxc.exe and spirv-val.exe.
     [string]$VulkanSdk = "C:\VulkanSDK\1.4.363.0",
     # Where the library ends up: next to the NRO, which is what the SD layout expects.
@@ -91,9 +94,15 @@ if (-not $SoloEmpaquetar) {
 
     # 1. The containers, out of the fastfiles.
     Paso "extract the containers from $GameRoot"
-    Ejecutar "python" @(
-        (Join-Path $raiz "tools/extraer_shaders.py"), $contenedores,
-        "--game-root", (Join-Path $raiz $GameRoot))
+    $extraccion = @((Join-Path $raiz "tools/extraer_shaders.py"), $contenedores,
+                    "--game-root", (Join-Path $raiz $GameRoot))
+    if ($ShadersDinamicos) {
+        $capturados = if ([System.IO.Path]::IsPathRooted($ShadersDinamicos)) { $ShadersDinamicos }
+                      else { Join-Path $raiz $ShadersDinamicos }
+        if (-not (Test-Path -PathType Container $capturados)) { throw "not found: $capturados" }
+        $extraccion += @("--dinamicos", $capturados)
+    }
+    Ejecutar "python" $extraccion
 
     # 2. The translator. clang++ is what this repository is verified with; the .sh uses MinGW g++.
     #    -DNOMINMAX: pch_min.h includes Windows.h, which defines a `min` macro that

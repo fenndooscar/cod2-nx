@@ -75,10 +75,13 @@ def main():
         if deshacer:
             nuevo, n = directa.subn(lambda m: 'sub_%s(ctx, base);' % m.group(1), texto)
         else:
+            # Repair existing direct calls too when a hook was added since the previous pass.
+            nuevo = directa.sub(lambda m: 'sub_%s(ctx, base);' % m.group(1)
+                                if 'sub_' + m.group(1) in con_gancho else m.group(0), texto)
             def cambiar(m):
                 return m.group(0) if 'sub_' + m.group(1) in con_gancho else '__imp__sub_%s(ctx, base);' % m.group(1)
-            nuevo = llamada.sub(cambiar, texto)
-            n = len(llamada.findall(texto)) - len(llamada.findall(nuevo))
+            nuevo = llamada.sub(cambiar, nuevo)
+            n = sum(a != b for a, b in zip(texto.splitlines(), nuevo.splitlines()))
         if nuevo != texto:
             open(ruta, 'w', encoding='utf-8', newline='\n').write(nuevo)
             ficheros += 1

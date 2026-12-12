@@ -49,6 +49,19 @@ The script runs the whole pipeline: extract, translate to HLSL, compile to SPIR-
 spirv-val, pack, check, and copy the library next to the NRO (`app/out/sw8/cod2_shaders.nfsp`). `-SoloEmpaquetar`
 re-runs only the last three steps over an extraction that is already there.
 
+### Runtime-compiled movie shaders
+
+The movie player compiles three additional programs from embedded HLSL: a passthrough VS and YUV pixel shaders with
+and without alpha. They are not in any fastfile. Runs 015/016 report all three missing and skip the movie draw before
+texture preparation, with either the guest or native decoder. A windowed PC run with
+`--cod2_nativo_volcar_shaders=<folder>` at startup saves original containers at the existing constructor hooks. Add them with
+`cod2_regenerar_biblioteca.ps1 -ShadersDinamicos <folder>` (optionally `-Salida assets/shaders_video` to keep the old
+fastfile-only build). The library then has 1,127 shaders, including the exact programs compiled by the game.
+The captures are game-derived data and must remain ignored. Installing just the NRO leaves the old library missing
+those programs; replace `cod2_shaders.nfsp` too. Conversely, the library alone is insufficient: the NRO's new
+`BeginVertices` hook (`sub_820A6908`) records the exact VS/PS objects for the movie's direct strip draw, whose patched
+VS cannot be identified from the ring's microcode alone.
+
 ### What was verified
 
 - **All 111 fastfiles in `assets/game_root/` inflate**, each to the size its own header declares, with no trailing

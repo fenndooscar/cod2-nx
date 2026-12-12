@@ -167,14 +167,37 @@ The result is `app/out/sw8/cod2.nro`. Rename it to `cod2-nx.nro` when you copy i
 when it relinks the ELF. If the ELF is already up to date and you deleted the NRO, `ninja` reports `no work to do`,
 the build succeeds, and no NRO appears. `tools/build.ps1` handles this by removing the ELF when the NRO is missing, and
 it fails with `the build left no app/out/sw8/cod2.nro` if the build still leaves none. If you build by hand and the NRO
-is missing, delete `app/out/sw8/cod2` and build again.
+is missing, delete `app/out/sw8/cod2` and build again. The script also checks CMake's actual exit code so an old NRO
+cannot hide a failed compiler process. If `cmake` on PATH resolves to devkitPro's MSYS2 build, select the native Windows
+one with `-CMake 'C:\Program Files\CMake\bin\cmake.exe'`.
+
+[The build script](../tools/build.ps1) reconfigures on every invocation, so `-Pgo generar`, `-Pgo usar`, or the default
+empty mode also takes effect with an existing cache. `-BuildDirectory app/out/sw8-pgo` selects a separate build folder;
+its first build must compile that folder's dependencies too. Preserve a release NRO before instrumenting the default
+folder, and restore empty PGO mode when returning to a normal build.
+
+See [CoD2 optimization transfer](optimizing-cod2.md) for the checked D3D/CRT changes, runtime controls, and register
+localization gates. Local correctness/build checks do not establish a console FPS improvement.
+
+On Switch, uploads now prefer CPU-cached memory (`cod2_nativo_subida_memoria = 1`); the copy workers finish and the
+written range is flushed before submission. Runs 015/016 measured roughly 3 GB/s cached writes versus 1.3 GB/s
+uncached, plus 0.53 ms flushing 8 MB. Use `0` for the SDK's old choice or `2` for uncached when comparing console
+frame times. This throughput result is not a measured FPS improvement. The later native run 018 measured
+3143 MB/s cached versus 2994 MB/s uncached, plus 0.76 ms flushing 8 MiB; it does not reproduce the earlier twofold
+throughput gap. Use a matched-scene console A/B run to choose the faster mode.
+
+Do not add the logs' CPU copy time to `ns_trabajo_gpu` as potential frame-time savings: the latter is submission-to-
+collection age, including queue residence, and jobs overlap. Runs 015/016 also do not establish inherited helper
+thread pinning: libnx's pthread creation explicitly restores the process core mask. An accepted preferred core and
+an immediate current-core reading are not evidence of a permanently restricted mask. Neither the affinity theory
+nor the former texture-generation theory explains the movie's skipped shader draws.
 
 Build options, in `app/CMakeLists.txt`:
 
 | Option | Normally | What it does |
 |---|---|---|
 | `COD2_LTO` | ON | Optimizes the translated code and the app as a whole at the end of the build ([LTO](glossary.md#lto)). It uses 2 jobs (`-flto=2`), because more do not fit in 16 GB of RAM. |
-| `COD2_PGO` | empty | `usar` ("use") builds with the recorded profile in `pgo/<edition>`. `generar` ("generate") builds a special NRO that records a new profile. **There is no profile for this game yet**, so leave it empty (see below). |
+| `COD2_PGO` | empty | `usar` ("use") builds with the recorded profile in `pgo/<edition>`; CoD2's is in `pgo/cod2/`. `generar` ("generate") builds a special NRO that records a new profile. Leave it empty for a normal build (see below). |
 | `COD2_ORDEN_FUNCIONES` | ON | Puts the functions that run most at the start of the program (list in `app/orden_funciones.ld`), which makes them faster to fetch. It also makes the link write `cod2.map` next to the ELF, which is what `tools/comprobar_orden.py` reads to check that the list did something: the linker ignores an entry it cannot match, silently. |
 
 The icon for the Homebrew Menu is not included. Put a 256x256 JPEG at `tools/switch/icono/cod2_icono.jpg`, or the
@@ -182,16 +205,44 @@ NRO gets libnx's default icon.
 
 ### The PGO profile
 
-[PGO](glossary.md#pgo) uses a record of which code runs most. **`pgo/` is empty on purpose.** The profiles that came
-with the fork were deleted: a GCC profile matches each function by a fingerprint of its name, and every recompiled
-function is named after its guest address, so a profile recorded for one game is worthless for another.
+[PGO](glossary.md#pgo) uses a record of which code runs most. **`pgo/cod2/` holds the CoD2 profile recorded on
+2026-10-25** (89 `.gcda`, 1.95 MB), and it stays ignored: `.gitignore` covers `pgo/*/*.gcda` and
+`pgo/*/volcados.txt`, and the files must never be committed, because they are derived from the game. The profiles
+that came with the fork were deleted and must never be restored: a GCC profile matches each function by a
+fingerprint of its name, and every recompiled function is named after its guest address, so a profile recorded for
+one game is worthless for another.
 
 To record one:
 
-1. Configure with `-DCOD2_PGO=generar` and build.
-2. Play. The NRO writes its counters to `sdmc:/switch/cod2-nx/pgo/` every three minutes.
-3. Copy the `.gcda` files into `pgo/<edition>/`.
-4. Build again with `-DCOD2_PGO=usar`.
+1. Configure with `-DCOD2_PGO=generar` and build, or run:
+
+   ```powershell
+   & tools/build.ps1 -MesaSdk C:\path\to\mesa-sdk\opt\devkitpro\portlibs\switch `
+     -CMake 'C:\Program Files\CMake\bin\cmake.exe' -Pgo generar
+   ```
+
+2. Use that training NRO in the existing SD installation and play several representative scenes for at least six
+   minutes. The NRO writes counters to `sdmc:/switch/cod2-nx/pgo/` every three minutes; verify the files were written
+   before ending the session. Instrumentation can slow the game; it is not a release-performance comparison.
+3. Copy the resulting `.gcda` files into `pgo/cod2/` for this tree. Keep the matching source and build paths.
+4. Build with `-Pgo usar` or `-DCOD2_PGO=usar`. An empty profile folder now fails configuration instead of silently
+   producing an untrained build. Return to empty `-Pgo ''` for a build without profile use.
+5. Check the build and the ordered functions:
+
+   ```powershell
+   python tools/comprobar_pgo.py --build app/out/pgo-usar --pgo pgo/cod2
+   python tools/comprobar_orden.py --map app/out/optimizar-pgo-usado/cod2.map
+   ```
+
+   The first checks that the build is set up to consume the profile and that every object has a matching `.gcda`;
+   the second proves that the functions listed in `app/orden_funciones.ld`, including their `.text.hot.<symbol>`
+   sections, are in the requested order in the map. Use the build folder and map of your own build; the paths above
+   are the ones this tree used.
+
+The [profile procedure](../pgo/README.md) lists what to collect and what the recorded set contains. Building the
+instrumented NRO supplies no FPS gain by itself, and the trained NRO built on 2026-10-25
+(`app/out/optimizar-pgo-usado/`) has not been measured on the console; see
+[CoD2 optimization transfer](optimizing-cod2.md#pgo-training).
 
 **Why the folder paths matter:** GCC finds each function in the profile by a fingerprint of its name. For functions
 that only exist inside one file (`static` functions, or those in an anonymous namespace), the fingerprint also includes
@@ -212,6 +263,22 @@ powershell -ExecutionPolicy Bypass -File shaders\cod2_regenerar_biblioteca.ps1
 
 It needs clang++ on `PATH` and DXC and spirv-val from the Vulkan SDK, and it leaves the library next to the NRO
 (`app/out/sw8/cod2_shaders.nfsp`). `shaders/README.md` says what each step does and what is verified.
+
+The movie player compiles three more shaders from embedded HLSL at runtime. A fastfile-only library lacks them:
+console runs 015/016 report an unidentified movie pixel shader and skip the video draw before texture preparation.
+Capture the original containers in a windowed PC run (startup-only `cod2_nativo_volcar_shaders`; empty disables capture), then include
+them when building the library:
+
+```powershell
+powershell -File tools/pc/jugar.ps1 -Ventana 960x540 -Extra --cod2_nativo_volcar_shaders=C:/path/to/captures
+powershell -File shaders/cod2_regenerar_biblioteca.ps1 -ShadersDinamicos C:/path/to/captures
+```
+
+Keep the captures and library ignored: both contain game-derived data. Replace `cod2_shaders.nfsp` alongside the NRO
+when installing the video fix. The NRO also hooks the movie's direct `BeginVertices` writer (`sub_820A6908`): it
+records the bound shader objects because D3D patches the VS before it reaches the ring. The old indexed-only hooks
+never saw these draws, so updating the library alone is also insufficient. For native-renderer PC tests, copy the
+library to `app/out/pc/cod2_shaders.nfsp`; `tools/pc/jugar.ps1` carries it into its runtime folder when available.
 
 The containers (the files that hold the shaders) are taken out of the disc files. For Call of Duty 2 they are not
 loose files: they are assets inside the `.ff` [fastfiles](glossary.md#fastfile), which are a 20-byte big-endian
@@ -266,8 +333,9 @@ game), or with a [forwarder](glossary.md#forwarder). Started from the album, it 
 ## Other editions
 
 **Not adapted to Call of Duty 2 yet.** The tools are here and work, but every file under `tools/editions/*/` holds
-Need for Speed: Most Wanted addresses, and there is no `pgo/<edition>` to match. The one case this game has is
-`default_mp.xex` (multiplayer), which is a different program and would need its own tree:
+Need for Speed: Most Wanted addresses, and no PGO set exists for an edition tree (the CoD2 profile in `pgo/cod2/`
+describes the main tree). The one case this game has is `default_mp.xex` (multiplayer), which is a different program
+and would need its own tree:
 
 - `tools/editions/crear_arbol.py` ("create tree") makes a copy of the app, `app_<edition>`, with all of our addresses
   translated to that edition.

@@ -25,6 +25,17 @@ docs/huecos.txt
 docs/punteros.txt
 tools/huecos_functions.toml
 
+# PGO profiles. A .gcda counts how often each recompiled function ran, and every recompiled
+# function is named after its guest address, so the files are derived from default.xex: they
+# stay on the build machine and out of the repository (AGENTS.md rule 1, trap 3). The folders
+# stay tracked, with their README.
+pgo/*/*.gcda
+pgo/*/volcados.txt
+
+# --- Local tooling ------------------------------------------------------------
+# The agent runtime's own configuration; it is not part of the port.
+WATCHDOG.yml
+
 # --- Build output -------------------------------------------------------------
 out/
 build/

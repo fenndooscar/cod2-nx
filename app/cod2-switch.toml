@@ -1,0 +1,4 @@
+cod2_renderizador = "nativo"
+cod2_video_bink_nativo = true
+cod2_nativo_subida_memoria = 1
+cod2_nativo_anillo_nucleo_exclusivo = false

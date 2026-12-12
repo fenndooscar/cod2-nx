@@ -15,9 +15,10 @@ recompilation with [ReXGlue](https://github.com/rexglue/rexglue-sdk).
 > Call of Duty 2's `default.xex` has been translated with ReXGlue, and the translated program runs on Windows: it
 > starts, mounts the game root, brings up D3D12, input and audio, plays its four startup cutscenes, reaches the main
 > menu, loads campaign levels, saves and returns to the menu, and keeps the campaign's progress across a restart.
-> **The Switch NRO now builds too** (`app/out/sw8/cod2.nro`, 44 MB) against a Mesa/NVK SDK built from this
-> repository's patch. What is *not* verified is the game running on the console, and gameplay as opposed to the menu —
-> see "Not done".
+> **The Switch NRO builds too** ([default output](app/out/sw8/cod2.nro)) against the repository's Mesa/NVK patch.
+> Supplied console gameplay logs now identify vertex traffic and small-target GPU work; the newly adapted changes
+> still need a console A/B run. PC campaign rendering and live register-marker checks are verified locally.
+> See the [CoD2 optimization transfer](docs/optimizing-cod2.md) for exact defaults, controls, checks and remaining gates.
 > Everything that names an address, a hook or a measured number is still being re-derived from this game's own
 > `default.xex`; treat any value inherited from the fork as a checklist of *what to look for*, not as an answer.
 
@@ -58,6 +59,13 @@ than WMV3, and the shaders live **inside compressed fastfiles** rather than in f
 
 Done and verified on Windows (see [docs/building.md](docs/building.md)):
 
+- **Adapted CoD2 D3D waits, CRT byte operations and checked register markers**, added same-origin vertex-prefix reuse,
+  and repaired the pending-texture refresh lifecycle. PC and Switch builds pass; the native PC campaign reaches a
+  rendered 3D scene. Global register-localization flags remain off pending the documented handoff/setjmp gates.
+  The [transfer report](docs/optimizing-cod2.md) separates these checks from unmeasured console FPS gains.
+- **Made PGO mode selection reliable** in [the build script](tools/build.ps1): it reconfigures an existing cache and
+  supports `-BuildDirectory`. `COD2_PGO=usar` now rejects an empty profile folder; see the [training procedure](pgo/README.md).
+
 - **Renamed** every `nfsmw_*` / `Nfsmw*` / `NFSMW*` file, symbol and identifier to `cod2`. 87 files renamed, 154
   rewritten. The one deliberate survivor is the build string `NfsMWEurope...Release` in
   [docs/editions.md](docs/editions.md), which is what the game itself reports.
@@ -65,7 +73,8 @@ Done and verified on Windows (see [docs/building.md](docs/building.md)):
   [docs/building.md](docs/building.md) that named the other game.
 - **Deleted the inherited PGO profiles** (1,328 `.gcda` files under `pgo/`). A GCC profile matches functions by a
   fingerprint of their name, and every recompiled function is named after its guest address, so the old profiles can
-  never match this game. `pgo/` is empty on purpose.
+  never match this game. `pgo/cod2/` now holds CoD2's own profile, recorded on the console on 2026-10-25; it is
+  ignored by `.gitignore` and never committed (see the [profile procedure](pgo/README.md)).
 - **Replaced the inherited address tables.** `app/huecos.toml` held 774 of the other game's addresses; it now holds
   112 of this game's, regenerated with `tools/huecos.py` from CoD2's own generated code and checked with
   `tools/comprobar_huecos.py`. The `app/overrides.toml` entries are still the other game's and are commented out,
@@ -163,10 +172,21 @@ Done and verified on Windows (see [docs/building.md](docs/building.md)):
   file then reads `set mis_01 "10"` / `set mis_02 "1"`, where before the fix no `63E83FFE` file was written at all.
   `app/src/cod2_consola.cpp` (new, gated on `cod2_consola`) hooks the seven functions on that path and logs what the
   game writes, which is how the record was caught.
+- **Movie shader coverage:** the startup video player compiles two YUV pixel shaders and a vertex shader at runtime.
+  They are absent from the 1,124 fastfile shaders; runs 015/016 skip their draws before texture preparation. Capture
+  missing containers with `cod2_nativo_volcar_shaders=<folder>` in a windowed PC run and pass that folder as
+  `-ShadersDinamicos` to `shaders/cod2_regenerar_biblioteca.ps1`. The resulting library has 1,127 shaders and must be
+  installed alongside the NRO. The NRO also hooks the movie's direct `BeginVertices` writer (`sub_820A6908`) so the
+  patched VS is paired with its original container. Captures and the library remain ignored game-derived data.
+  `tools/pc/jugar.ps1` also copies `app/out/pc/cod2_shaders.nfsp` into its runtime folder when available.
+- **Switch uploads prefer CPU-cached memory.** The console's startup write test measured 3,089 MB/s cached versus
+  1,311 MB/s uncached, with a 0.53 ms flush for 8 MB. The existing submission path waits for copy workers and publishes
+  the written range. `cod2_nativo_subida_memoria = 0` restores the SDK choice; full console FPS still needs comparison.
 - **Fixed `tools/build.ps1` reporting a build it had not done.** `cod2.nro` is a POST_BUILD step of the `cod2` target,
   not a ninja output, so once the ELF is up to date `ninja` has nothing to do: deleting the NRO and rebuilding printed
   `Built … in 0 min` and left no NRO at all. The script now removes the ELF when the NRO is missing, which forces the
-  relink and the step, and fails loudly if the build still leaves no NRO.
+  relink and the step, and fails loudly if the build still leaves no NRO. It also checks the native CMake exit code
+  directly, so a short-lived failed process cannot be reported as success with yesterday's NRO still present.
 - **Asked the console for the GPU profile the game never asks for itself.** Every profiler report of an in-game session
   carried the same line, `relojes: CPU 1020.0 MHz, GPU 307.2 MHz, memoria 2131.2 MHz`, and neither `switch-logs/logs/`
   nor `switch-logs/logs-old-1/` had a single `[apm]` line in `rex_stderr.log`: nothing was requesting anything, so the

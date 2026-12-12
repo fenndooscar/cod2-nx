@@ -218,6 +218,7 @@ struct EstadisticasDibujos {
   // Deduplication of vertex uploads within the frame.
   uint64_t dedupe_aciertos = 0;
   uint64_t dedupe_bytes = 0;
+  uint64_t dedupe_prefijos_bytes = 0;
   uint64_t dedupe_colisiones = 0;
   uint64_t bytes_indices = 0;
   uint64_t samplers = 0;          // samplers preparados

@@ -26,11 +26,24 @@ link actually produced can be compared. The build writes it next to the ELF (`ap
 A listed section that the map does not mention was not placed. That is only a failure if *neither* of a function's
 two names was placed, so consecutive entries that differ by the `__imp__` prefix are read as one function.
 
+A third way to get it wrong, found on the first profile-guided build (2026-10-25): with profile feedback GCC
+applies `-freorder-functions` and puts the code of the profile-hot functions in `.text.hot.<symbol>` sections
+instead of `.text.<symbol>`. The ordering script then matched nothing for **303 of its 1015 functions** - the
+hottest ones, by definition - and the linker said nothing; they landed after the ordered block. The check reads
+the `hot.`, `unlikely.` and `cold.` prefixes as the same function, and tools/calientes.py now writes the
+`*(.text.hot.<symbol>)` pattern next to each `*(.text.<symbol>)`, so the entries do place.
+
+A placed section is not necessarily a section *in its place*: the same build had those 303 sections present,
+contiguously, after the whole ordered block. A presence-only check passed. So the check also reads the map's
+input sections in placement order and requires them to follow the order the script asks for; a section that
+matches but lands elsewhere fails with "FALLO DE ORDEN".
+
 Usage:
     python tools\\comprobar_orden.py
     python tools\\comprobar_orden.py --map app/out/sw8/cod2.map --orden app/orden_funciones.ld
 
-Exit code 1 when any listed function was placed nowhere.
+Exit code 1 when a listed function was placed nowhere, or when the requested sections are not placed in the
+requested order.
 """
 
 import argparse
@@ -40,11 +53,31 @@ import sys
 
 RE_PATRON = re.compile(r'^\s*\*\(\.text\.([^()]+)\)\s*$', re.M)
 RE_COLOCADA = re.compile(r'^ \.text\.([A-Za-z0-9_.$]+)(?:\s+0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+.*)?$')
+# Section-name prefixes GCC gives to the same function: hot and cold parts from -freorder-functions and
+# -freorder-blocks-and-partition. `.text.hot.sub_X` holds sub_X's hot code, so for this check it is sub_X.
+RE_PREFIJOS = ('hot.', 'unlikely.', 'cold.')
+
+
+def sin_prefijo(nombre):
+    """`hot.__imp__sub_X` -> `__imp__sub_X`; a name without a prefix is returned as it is."""
+    for prefijo in RE_PREFIJOS:
+        if nombre.startswith(prefijo):
+            return nombre[len(prefijo):]
+    return nombre
 
 
 def leer_patrones(ruta):
-    """The symbols whose sections the linker script asks for, in the order it asks for them."""
-    return RE_PATRON.findall(open(ruta, encoding='utf-8').read())
+    """The symbols whose sections the linker script asks for, in the order it asks for them.
+
+    Each symbol is asked for twice, plain and `.text.hot.`; both become the same name here, and consecutive
+    duplicates are dropped, so the list is the one function order the script means.
+    """
+    nombres = [sin_prefijo(n) for n in RE_PATRON.findall(open(ruta, encoding='utf-8').read())]
+    unicos = []
+    for n in nombres:
+        if not unicos or unicos[-1] != n:
+            unicos.append(n)
+    return unicos
 
 
 def leer_colocadas(ruta):
@@ -53,7 +86,7 @@ def leer_colocadas(ruta):
     for linea in open(ruta, encoding='utf-8', errors='replace'):
         m = RE_COLOCADA.match(linea.rstrip('\n'))
         if m:
-            colocadas.add(m.group(1))
+            colocadas.add(sin_prefijo(m.group(1)))
     return colocadas
 
 
@@ -68,6 +101,67 @@ def agrupar(nombres):
                 continue
         grupos.append([n])
     return grupos
+
+
+RE_SECCION = re.compile(r'^ (\.text\.[A-Za-z0-9_.$]+)\s*$')
+RE_LITERAL = re.compile(r'^\s*\*\((\.text\.[^()]+)\)\s*$', re.M)
+
+
+def leer_literales(ruta):
+    """The section names the script asks for, verbatim, in order (`*(.text.hot.sub_X)` -> `.text.hot.sub_X`)."""
+    pedidas = []
+    for n in RE_LITERAL.findall(open(ruta, encoding='utf-8').read()):
+        if not pedidas or pedidas[-1] != n:
+            pedidas.append(n)
+    return pedidas
+
+
+def leer_secuencia(ruta):
+    """The input sections of the output `.text`, in the order the map shows them being placed.
+
+    Only the `Linker script and memory map` half of the file counts: the `Discarded input sections` block at
+    the top lists sections in object order, with addresses, and reading it mixes objects that were dropped by
+    --gc-sections into the placement order.
+    """
+    secuencia = []
+    dentro = False
+    for linea in open(ruta, encoding='utf-8', errors='replace'):
+        linea = linea.rstrip('\n')
+        if not dentro:
+            if linea.startswith('Linker script and memory map'):
+                dentro = True
+            continue
+        m = RE_SECCION.match(linea)
+        if m:
+            secuencia.append(m.group(1))
+    return secuencia
+
+
+def comprobar_orden(pedidas, secuencia):
+    """The requested sections must appear in the map in the order the script asks for them.
+
+    This is what catches a section that is *placed but not where the list says*: with profile feedback GCC
+    files the profile-hot functions under `.text.hot.<symbol>`, and before 2026-10-25 the script asked only
+    for `.text.<symbol>`, so 303 hot functions were placed, contiguously, after the whole ordered block. They
+    existed, so a presence-only check passed; their order did not match, which is what this compares.
+
+    Returns the offending positions, empty when the order holds.
+    """
+    conjunto = set(pedidas)
+    en_mapa = []
+    for s in secuencia:
+        if s in conjunto and (not en_mapa or en_mapa[-1] != s):
+            # One pattern can match the same section name in two objects (two `decode_frame` functions);
+            # they are placed together, so for the order they are one entry.
+            en_mapa.append(s)
+    esperado = [s for s in pedidas if s in set(en_mapa)]
+    fallos = []
+    for i, (esperada, vista) in enumerate(zip(esperado, en_mapa)):
+        if esperada != vista:
+            fallos.append((i, esperada, vista))
+    if len(en_mapa) != len(esperado):
+        fallos.append((len(esperado), "fin de la lista", "quedan %d secciones" % (len(en_mapa) - len(esperado))))
+    return fallos
 
 
 def main():
@@ -107,14 +201,25 @@ def main():
         if len(sin_sitio) > 20:
             print("  ... y %d mas" % (len(sin_sitio) - 20))
 
+    fallos_orden = comprobar_orden(leer_literales(args.orden), leer_secuencia(args.map))
+    if fallos_orden:
+        print()
+        print("FALLO DE ORDEN: las secciones que pide %s no aparecen en %s en ese orden. Estan colocadas,"
+              % (args.orden, args.map))
+        print("pero no donde la lista dice - que es lo mismo que no estarlo para la cache de instrucciones.")
+        for i, esperada, vista in fallos_orden[:10]:
+            print("  posicion %d: la lista pide %s; el mapa tiene %s" % (i, esperada, vista))
+
     if len(sin_sitio) > args.tolerancia * len(grupos):
         print()
         print("FALLO: %d de %d funciones de %s no ocupan el sitio que la lista les da."
               % (len(sin_sitio), len(grupos), args.orden))
         return 1
+    if fallos_orden:
+        return 1
 
     print()
-    print("Las %d de %d funciones de %s ocupan el sitio que la lista les da."
+    print("Las %d de %d funciones de %s ocupan el sitio que la lista les da, en el orden que pide."
           % (len(grupos) - len(sin_sitio), len(grupos), args.orden))
     return 0
 

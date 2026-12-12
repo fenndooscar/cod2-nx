@@ -1,5 +1,10 @@
 // cod2 - native renderer: deduplication of vertex uploads within a frame.
 //
+// The numerical examples below are inherited NFSMW measurements, not CoD2 results.
+// CoD2 extension: same-origin prefixes reuse the larger cached copy within the same frame and generation.
+// Full-content fingerprint mode stays exact-size. Disable prefixes with cod2_nativo_dedupe_vertices_prefijos.
+// ponytail: prefixes only; add an interval index only if console profiles justify more than this O(1) lookup.
+//
 // The problem, measured
 // ---------------------
 // Every draw copies to the upload buffer the [vmin..vmax] range of each of its vertex bindings,
@@ -128,12 +133,14 @@ class DedupeVertices {
     uint64_t vista = 0;
   };
   bool Buscar(uint64_t direccion, uint32_t bytes, uint32_t orden, uint64_t& offset,
-              uint64_t huella = 0, Choque* choque = nullptr) {
+              uint64_t huella = 0, Choque* choque = nullptr, bool prefijos = true) {
     ++consultas_;
     const uint64_t clave = Clave(direccion, orden);
-    const Entrada& e = tabla_[Indice(clave, bytes)];
+    const Entrada& e = tabla_[Indice(clave)];
+    // Same origin/order and a contained prefix: its swapped bytes are identical. No interval scan.
+    // A full-range fingerprint cannot validate a shorter prefix, so paranoid lookups stay exact.
     if (e.fotograma != fotograma_ || e.generacion != generacion_ || e.clave != clave ||
-        e.bytes != bytes) {
+        e.bytes < bytes || (e.bytes != bytes && (huella != 0 || !prefijos))) {
       return false;
     }
     if (huella != 0 && e.huella != huella) {
@@ -145,6 +152,7 @@ class DedupeVertices {
     }
     ++aciertos_;
     bytes_ahorrados_ += bytes;
+    if (e.bytes != bytes) bytes_prefijos_ += bytes;
     offset = e.offset;
     return true;
   }
@@ -153,9 +161,9 @@ class DedupeVertices {
   void Anotar(uint64_t direccion, uint32_t bytes, uint32_t orden, uint64_t offset,
               uint64_t huella = 0) {
     const uint64_t clave = Clave(direccion, orden);
-    Entrada& e = tabla_[Indice(clave, bytes)];
+    Entrada& e = tabla_[Indice(clave)];
     if (e.fotograma == fotograma_ && e.generacion == generacion_ &&
-        (e.clave != clave || e.bytes != bytes)) {
+        e.clave != clave) {
       ++colisiones_;  // another live entry loses its slot: the table is too small
     }
     e.clave = clave;
@@ -170,6 +178,7 @@ class DedupeVertices {
   uint64_t consultas() const { return consultas_; }
   uint64_t aciertos() const { return aciertos_; }
   uint64_t bytes_ahorrados() const { return bytes_ahorrados_; }
+  uint64_t bytes_prefijos() const { return bytes_prefijos_; }
   uint64_t colisiones() const { return colisiones_; }
   uint64_t olvidos() const { return olvidos_; }
   uint64_t discrepancias() const { return discrepancias_; }
@@ -193,8 +202,8 @@ class DedupeVertices {
 
   // Multiply-and-shift mix (splitmix). Cheap, and it spreads aligned addresses well, which is
   // exactly what arrives here.
-  static size_t Indice(uint64_t clave, uint32_t bytes) {
-    uint64_t x = clave ^ (uint64_t(bytes) * 0x9E3779B97F4A7C15ull);
+  static size_t Indice(uint64_t clave) {
+    uint64_t x = clave;
     x ^= x >> 30;
     x *= 0xBF58476D1CE4E5B9ull;
     x ^= x >> 27;
@@ -208,6 +217,7 @@ class DedupeVertices {
   uint64_t consultas_ = 0;
   uint64_t aciertos_ = 0;
   uint64_t bytes_ahorrados_ = 0;
+  uint64_t bytes_prefijos_ = 0;
   uint64_t colisiones_ = 0;
   uint64_t olvidos_ = 0;
   uint64_t discrepancias_ = 0;

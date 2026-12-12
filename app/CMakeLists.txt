@@ -26,6 +26,8 @@ set(COD2_SOURCES
     # Write stamps for guest physical memory: what lets the renderer keep persistent GPU copies of geometry
     # without reading the bytes again. Fed by the CRT hooks above; see src/cod2_paginas_escritura.h.
     src/cod2_paginas_escritura.cpp
+    # Scalar dirty-register runs, checked against CoD2's original emitter before applying.
+    src/cod2_d3d_registros_nativo.cpp
     # Profile dump of the instrumented build for PGO (COD2_PGO=generar; empty otherwise).
     src/cod2_pgo.cpp
     # The console profile the game never asks for itself: 460.8 MHz of GPU in handheld through apm
@@ -214,6 +216,10 @@ if(REXGLUE_PLATFORM_SWITCH)
             target_link_options(cod2 PRIVATE -fprofile-generate -Wl,--wrap=fopen)
             target_compile_definitions(cod2 PRIVATE COD2_PGO_GENERAR=1 "COD2_PGO_DIR=\"${COD2_PGO_DIR}\"")
         elseif(COD2_PGO STREQUAL "usar")
+            file(GLOB COD2_PGO_DATOS "${COD2_PGO_DIR}/*.gcda")
+            if(NOT COD2_PGO_DATOS)
+                message(FATAL_ERROR "No CoD2 profiles in ${COD2_PGO_DIR}; record with COD2_PGO=generar first")
+            endif()
             set(COD2_PGO_OPCIONES -fprofile-use=${COD2_PGO_DIR} "-fprofile-prefix-path=${COD2_PGO_PREFIJO}"
                                    -fprofile-partial-training -fno-profile-values -fprofile-correction
                                    -Wno-missing-profile

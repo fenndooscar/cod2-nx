@@ -57,8 +57,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $origen 'cod2.exe'))) {
 
 New-Item -ItemType Directory -Path $Destino -Force | Out-Null
 $copiados = 0
-foreach ($f in 'cod2.exe', 'rexruntime.dll', 'rexgpu-xenos.dll') {
+foreach ($f in 'cod2.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'cod2_shaders.nfsp') {
   $de = Join-Path $origen $f
+  # The native renderer needs this beside the EXE; it is optional for an emulated-GPU-only build.
+  if ($f -eq 'cod2_shaders.nfsp' -and -not (Test-Path -LiteralPath $de)) { continue }
   $a = Join-Path $Destino $f
   if ($SinCopiar -and (Test-Path -LiteralPath $a)) { continue }
   $igual = (Test-Path -LiteralPath $a) -and

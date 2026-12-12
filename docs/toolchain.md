@@ -166,8 +166,9 @@ sources:
      a folder on the SD card.
    - A background thread saves the counters and resets them every three minutes (`__gcov_dump` and `__gcov_reset`),
      so a crash or closing the game does not lose the session. Each save adds to the counters already in the files.
-   - For a good profile, play as much as you can: menus, races, videos, every mode. (The profile in `pgo/` comes from
-     a small test, not from a full playthrough.)
+   - For a good profile, play as much as you can: menus, races, videos, every mode. (The CoD2 profile now in
+     `pgo/cod2/` comes from about six minutes of console play, not from a full playthrough: 23.9 % of the
+     instrumented functions ran.)
 2. **The optimized build** (`-fprofile-use=<folder> -fprofile-partial-training`, LTO on), with the `.gcda` files
    copied from the SD card, keeping their names. `-fprofile-prefix-path` must be the build folder written the Windows
    way, with backslashes, or the names do not match.

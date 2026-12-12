@@ -86,6 +86,25 @@ int main() {
   Exigir(d.Buscar(0x4000, 32, 0, offset, 0), "huella 0 no comprueba contenido (camino normal)");
   Exigir(d.discrepancias() == 1, "y no inventa una discrepancia");
 
+  // 7. A smaller prefix at the same origin/order reuses the full cached upload, with the same lifetime.
+  d.NuevoFotograma(6);
+  d.Anotar(0x5000, 512, 2, 0x20000);
+  Exigir(d.Buscar(0x5000, 128, 2, offset) && offset == 0x20000,
+         "a contained prefix reuses the uploaded start");
+  Exigir(d.bytes_prefijos() == 128, "prefix savings are counted separately");
+  Exigir(!d.Buscar(0x5000, 128, 2, offset, 0, nullptr, false),
+         "disabling prefixes retains exact-size lookup");
+  Exigir(!d.Buscar(0x5000, 128, 1, offset), "a prefix cannot change the byte order");
+  Exigir(!d.Buscar(0x5000, 516, 2, offset), "a prefix cannot extend beyond the upload");
+  Exigir(!d.Buscar(0x5004, 128, 2, offset), "a different origin is not a prefix hit");
+  Exigir(!d.Buscar(0x5000, 128, 2, offset, 0x3333),
+         "a full-range fingerprint never validates a shorter prefix");
+  d.Olvidar();
+  Exigir(!d.Buscar(0x5000, 128, 2, offset), "a guest sync invalidates prefixes too");
+  d.Anotar(0x5000, 512, 2, 0x20000);
+  d.NuevoFotograma(7);
+  Exigir(!d.Buscar(0x5000, 128, 2, offset), "a new upload slot invalidates prefixes too");
+
   std::printf(fallos ? "\n%d FALLOS\n" : "\n%d fallos: todo bien\n", fallos);
   return fallos ? 1 : 0;
 }

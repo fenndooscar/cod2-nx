@@ -6,7 +6,9 @@
 > driver, the build options — is the same machinery this port uses, so they are worth reading in full. But every
 > address, every hook, every measured number and every edition list in them belongs to that other game. Read them as
 > a guide to how the port works, not as a description of Call of Duty 2. See the [README](../README.md) for the state
-> of this port.
+> of this port. The two exceptions are [optimizing-cod2.md](optimizing-cod2.md) and
+> [console-runs.md](console-runs.md), which were written for this port and describe Call of Duty 2, not the other
+> game.
 
 ## Start here
 
@@ -60,3 +62,5 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | [editions.md](editions.md) | How every edition and language of the game is supported |
 | [measuring.md](measuring.md) | How to measure performance on the console without being misled |
 | [performance-history.md](performance-history.md) | How the frame rate went from a few FPS to about 30, step by step |
+| [optimizing-cod2.md](optimizing-cod2.md) | The CoD2 optimization transfer: checked D3D/CRT changes, the register-localization gates, and the profile-guided build |
+| [console-runs.md](console-runs.md) | What the console logs prove: the native sessions and frame times, the PGO training dumps, and the stale crash dumps |

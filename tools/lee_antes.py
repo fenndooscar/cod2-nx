@@ -1,7 +1,18 @@
+"""Lexical read-before-write candidates in generated C++ (bare and ctx.* registers).
+
+This is a navigation heuristic, NOT a register-localization safety gate: it has no
+CFG/call summaries and treats partial writes coarsely. A zero total proves nothing.
+Run: python tools/lee_antes.py app/generated/default
+"""
 import re,glob,sys
 gen=sys.argv[1]
 fn_re=re.compile(r'^DEFINE_REX_FUNC\((sub_[0-9A-F]+)\)')
 tok=re.compile(r'(?<![.\w])(r(?:1[4-9]|2[0-9]|3[01])|f(?:1[4-9]|2[0-9]|3[01])|v(?:1[4-9]|2[0-9]|3[01]|6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|cr[0-7]|ctr|xer)\b')
+def normalizar(linea):
+    return linea.strip().replace('ctx.', '')
+
+assert tok.findall(normalizar('ctx.r28.u64 + ctx.cr6.eq + ctx.xer.ca + ctx.ctr.u32')) == ['r28', 'cr6', 'xer', 'ctr']
+assert tok.findall(normalizar('r28.u64 + cr6.eq')) == ['r28', 'cr6']
 asg=re.compile(r'^([A-Za-z0-9_]+)(?:\.[A-Za-z0-9_\[\]]+)*\s*=[^=]')
 res={}
 for f in sorted(glob.glob(gen+'/cod2_recomp.*.cpp')):
@@ -13,9 +24,9 @@ for f in sorted(glob.glob(gen+'/cod2_recomp.*.cpp')):
         if ln.startswith('}'):
             if bad: res[cur]=bad
             cur=None;continue
-        s=ln.strip()
+        s=normalizar(ln)
         if not s or s.startswith('//') or s.startswith('PPC') or s.startswith('uint') or s.startswith('REX_FUNC_PROLOGUE'): continue
-        if s.startswith('REX_STORE') and re.search(r',\s*(r|f)\d+\.(u64|f64)\);$',s) and ('ctx.r1.' in s): continue  # guardado de prologo
+        if s.startswith('REX_STORE') and re.search(r',\s*(r|f)\d+\.(u64|f64)\);$',s) and ('r1.' in s): continue  # guardado de prologo
         s2=re.sub(r'compare<[^>]*>\([^;]*,\s*xer\)','',s)
         s2=re.sub(r'cr\d\.so = xer\.so;','',s2)
         mc=re.match(r'^(cr[0-7])\.compare',s)
@@ -37,3 +48,4 @@ for f in sorted(glob.glob(gen+'/cod2_recomp.*.cpp')):
         # calls through a function pointer to simd that write by reference: ignore
 for n in sorted(res): print(n, ' '.join(sorted(res[n])), '|', list(res[n].values())[0])
 print('TOTAL',len(res),file=sys.stderr)
+print('Lexical candidates only; zero is not a safety proof (no CFG/call analysis).',file=sys.stderr)

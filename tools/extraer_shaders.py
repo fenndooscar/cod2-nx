@@ -17,6 +17,10 @@
 # How to use it
 #     python tools/extraer_shaders.py assets/shaders_ff
 #     python tools/extraer_shaders.py assets/shaders_ff --solo common
+#     python tools/extraer_shaders.py assets/shaders_video --dinamicos assets/shaders_dinamicos
+#
+# --dinamicos adds original containers saved by cod2_nativo_volcar_shaders, including the movie player's
+# three runtime-compiled shaders. They pass the same bounds checks and content deduplication as fastfiles.
 #
 # The output folder must not exist. It gets one `.bin` per *distinct* container, named the way
 # `cod2_buscar_contenedores.cpp` names them (`v_` vertex, `p_` pixel), plus `procedencia.tsv`: which
@@ -100,6 +104,8 @@ def main():
         help="folder with the .ff fastfiles",
     )
     ap.add_argument("--solo", default="", help="only fastfiles whose name contains this")
+    ap.add_argument("--dinamicos", type=pathlib.Path,
+                    help="original containers captured with cod2_nativo_volcar_shaders")
     args = ap.parse_args()
 
     salida = pathlib.Path(args.salida)
@@ -139,6 +145,22 @@ def main():
             )
             encontrados += 1
         print("%-28s %3d containers (%d MB inflated)" % (fichero.name, encontrados, len(texto) >> 20))
+
+    if args.dinamicos is not None:
+        if not args.dinamicos.is_dir():
+            raise ValueError("runtime shader folder not found: %s" % args.dinamicos)
+        for fichero in sorted(args.dinamicos.glob("*.bin")):
+            datos = fichero.read_bytes()
+            candidatos = list(contenedores(datos))
+            if len(candidatos) != 1 or candidatos[0][0] != 0 or sum(candidatos[0][1:]) != len(datos):
+                raise ValueError("invalid runtime shader container: %s" % fichero)
+            _, virtual, fisico = candidatos[0]
+            huella = hashlib.sha256(datos).digest()
+            if huella not in unicos:
+                unicos[huella] = (datos, len(unicos))
+            nombre = "%c_%06d.bin" % (b"pv"[datos[3] & 1], unicos[huella][1])
+            indice.append("%s\t0\t%s\t0x%08X\t%d\t%d\n" %
+                          (fichero.name, nombre, struct.unpack_from(">I", datos)[0], virtual, fisico))
 
     for datos, n in unicos.values():
         (salida / ("%c_%06d.bin" % (b"pv"[datos[3] & 1], n))).write_bytes(datos)

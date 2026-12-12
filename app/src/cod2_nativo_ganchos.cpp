@@ -1,4 +1,12 @@
 // cod2 - native renderer, step C5b (see cod2_nativo_ganchos.h).
+//
+// The movie player compiles three shaders at startup rather than loading them from fastfiles. Runs 015/016
+// report them missing and the ring skips their draws before texture preparation. With
+// cod2_nativo_volcar_shaders set to a folder, the constructor hooks save missing original containers there
+// for shaders/cod2_regenerar_biblioteca.ps1 -ShadersDinamicos. Empty (default) disables capture.
+// The movie also bypasses the indexed Draw* writers: its BeginVertices (820A6908) now records the bound
+// shader objects through the same queue. Without this, a library with all three programs still loses
+// the patched VS and skips every video draw. cod2_renderizador=xenos bypasses native draw matching.
 
 #include "cod2_nativo_ganchos.h"
 
@@ -16,6 +24,15 @@
 #include <unordered_map>
 #include <array>  // cod2_d3d_vegetacion_juego
 #include <string>
+#include <filesystem>
+#include <fstream>
+#define XXH_FORCE_MEMORY_ACCESS 0
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
+REXCVAR_DEFINE_STRING(cod2_nativo_volcar_shaders, "", "COD2",
+                      "Folder for missing original shader containers, for offline translation; empty disables capture")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(cod2_nativo_sombra_d3d, false, "COD2",
                     "Renderizador nativo (24/09, fase 1 del renderizador a nivel de Direct3D): en 1 de cada 64 "
@@ -234,7 +251,8 @@ namespace ganchos_detalle {
 
 const EntradaShader* IdentificarCreacion(const uint8_t* base, uint32_t direccion, bool vertices) {
   ShadersNativos* shaders = g_shaders.load(std::memory_order_acquire);
-  if (!shaders || !direccion || direccion > UINT32_MAX - 24) {
+  const std::string& carpeta = REXCVAR_GET(cod2_nativo_volcar_shaders);
+  if ((!shaders && carpeta.empty()) || !direccion || direccion > UINT32_MAX - 24) {
     return nullptr;
   }
   const uint8_t* p = base + direccion;
@@ -245,7 +263,22 @@ const EntradaShader* IdentificarCreacion(const uint8_t* base, uint32_t direccion
   if (total < 24 || total > 65536 || uint64_t(direccion) + total > (uint64_t(1) << 32)) {
     return nullptr;
   }
-  return shaders->IdentificarContenedor(std::span<const uint8_t>(p, size_t(total)));
+  const auto* entrada = shaders ? shaders->IdentificarContenedor(std::span<const uint8_t>(p, size_t(total))) : nullptr;
+  if (!entrada && !carpeta.empty()) {
+    const auto ruta = std::filesystem::path(carpeta) /
+                      fmt::format("{}_dinamico_{:016X}.bin", vertices ? 'v' : 'p', XXH3_64bits(p, size_t(total)));
+    std::error_code ec;
+    std::filesystem::create_directories(ruta.parent_path(), ec);
+    if (!ec && !std::filesystem::exists(ruta, ec)) {
+      std::ofstream archivo(ruta, std::ios::binary);
+      if (archivo.write(reinterpret_cast<const char*>(p), std::streamsize(total)) && archivo.flush()) {
+        REXLOG_INFO("[nativo] Saved missing shader container: {} ({} bytes)", ruta.string(), total);
+      } else {
+        REXLOG_WARN("[nativo] Could not save shader container: {}", ruta.string());
+      }
+    }
+  }
+  return entrada;
 }
 
 void RecordarCreacion(uint32_t objeto, const EntradaShader* entrada, bool vertices) {
@@ -1141,7 +1174,7 @@ REX_HOOK_RAW(sub_8209B9D0) {
  *       then not a record per packet.
  *
  * WHY THE RING WRITERS ARE THE SEAM
- *   Every draw of every layer ends in one of two functions, and each call emits exactly one DRAW_INDX packet:
+ *   Indexed draws end in one of two functions, and each call emits exactly one DRAW_INDX packet:
  *
  *     sub_820A7228  the buffer shape:  (ring, primType, baseVertex, baseIndex, indexCount)
  *     sub_820A6F30  the user-pointer shape, via sub_820A6C18: (ring, primType, firstVertex, vertexCount,
@@ -1190,6 +1223,16 @@ void AnotarEscrituraDeAnillo(const uint8_t* base, uint32_t primitivas, uint32_t 
 }
 
 }  // namespace
+
+REX_EXTERN(__imp__sub_820A6908);
+REX_HOOK_RAW(sub_820A6908) {  // BeginVertices(device, primitive, vertexCount, stride)
+  // CoD2's movie draw (8247E60C) and the 820A6BA8 shim call this writer directly, bypassing the two
+  // indexed writers. The packet uses triangle strip 6 and r5 vertices, not an index count in r7.
+  AnotarEscrituraDeAnillo(base, ctx.r4.u32, 0, ctx.r5.u32, ctx.r5.u32,
+                          cod2::nativo::FuncionDibujo::kVertices);
+  __imp__sub_820A6908(ctx, base);
+  cod2::nativo::TerminarDibujo();
+}
 
 REX_EXTERN(__imp__sub_820A7228);
 REX_HOOK_RAW(sub_820A7228) {  // buffer shape: (ring, primType, baseVertex, baseIndex, indexCount)

@@ -1193,6 +1193,8 @@ REXCVAR_DEFINE_INT32(cod2_nativo_prueba_mip_puntual_alternar_s, 0, "COD2",
 REXCVAR_DEFINE_BOOL(cod2_nativo_dedupe_vertices, true, "COD2",
                     "Renderizador nativo (21/09): si dos dibujos del mismo fotograma piden el mismo rango de "
                     "vertices, se sube una sola vez. El informe C6 anota aciertos y MB ahorrados");
+REXCVAR_DEFINE_BOOL(cod2_nativo_dedupe_vertices_prefijos, true, "COD2",
+                    "Reuse same-origin vertex prefixes within the current upload generation; false keeps exact sizes");
 /*
  * Proves that the vertex deduplication never serves a range whose bytes have changed.
  *
@@ -1446,10 +1448,15 @@ REXCVAR_DEFINE_BOOL(cod2_nativo_sin_ps_sin_color, true, "COD2",
 REXCVAR_DEFINE_STRING(cod2_nativo_diag_omitir_ps, "", "COD2",
                       "Renderizador nativo: numeros de PS separados por comas cuyos dibujos no "
                       "se graban (solo pruebas, para localizar un dibujo)");
-// A review of other Switch projects found that in NVK for Tegra the memory type the SDK picks for uploads
-// (without HOST_CACHED) is an NvMap without CPU caching, and wine-nx measured on the console that writing
-// there is slow. All vertex copies go to this buffer, so it can be chosen for an A/B test.
-REXCVAR_DEFINE_INT32(cod2_nativo_subida_memoria, 0, "COD2",
+// Runs 015/016 select uncached uploads although cached writes measure 2996/3089 MB/s plus
+// 0.52/0.53 ms flush per 8 MB, versus 1253/1311 MB/s uncached. AntesDeEnviar waits for copy workers
+// and flushes the written range before submission. Keep 0/2 as the runtime escape hatch.
+#if REX_PLATFORM_SWITCH
+constexpr int32_t kMemoriaSubidaPredeterminada = 1;
+#else
+constexpr int32_t kMemoriaSubidaPredeterminada = 0;
+#endif
+REXCVAR_DEFINE_INT32(cod2_nativo_subida_memoria, kMemoriaSubidaPredeterminada, "COD2",
                      "Renderizador nativo: memoria del bufer de subida. 0 = la que elige el SDK (en la Switch, sin "
                      "cache de CPU), 1 = con cache de CPU (se publica con vkFlushMappedMemoryRanges antes de "
                      "enviar), 2 = sin cache de CPU")
@@ -4163,7 +4170,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       DedupeVertices::Choque choque;
       if (dedupe_activo_ &&
           dedupe_.Buscar(origen.direccion, origen.bytes, uint32_t(origen.orden), offset, huella,
-                         dedupe_paranoico_ ? &choque : nullptr)) {
+                         dedupe_paranoico_ ? &choque : nullptr, dedupe_prefijos_)) {
         offsets_vertices[b] = offset;
         continue;
       }
@@ -4410,7 +4417,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       // counted apart: there are dozens per frame, they all write 0.0 by construction, and they filled the
       // 60-entry budget on their own, which hid the real question - whether the scene's own geometry writes
       // depth at all.
-      const bool es_efecto_2d = p.vs && p.vs->numero == kQuadEscenaVs && ps && ps->numero == kQuadEscenaPs;
+      const bool es_efecto_2d = p.vs && p.vs->shader->huella == kHuellaQuadEscenaVs && ps && ps->shader->huella == kHuellaQuadEscenaPs;
       if (es_efecto_2d) {
         ++efectos_2d_z_en_pase_;
       } else {
@@ -4453,7 +4460,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
        * leaves the scene's depth at 0.0 - and whether that happens before or after the game's own depth
        * pre-pass.
        */
-      if (p.vs && p.vs->numero == kQuadEscenaVs && ps && ps->numero == kQuadEscenaPs && claves[4]) {
+      if (p.vs && p.vs->shader->huella == kHuellaQuadEscenaVs && ps && ps->shader->huella == kHuellaQuadEscenaPs && claves[4]) {
         quad_en_pase_ = true;
       }
       const bool estencil = (control_profundidad & 0x1) != 0;
@@ -4512,7 +4519,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     // every later fragment. Dropping only its depth write separates "the quad is the only thing in the way"
     // from "the 3D scene's own z is unusable".
     uint32_t control_profundidad_clave = control_profundidad;
-    if (sin_z_quad_escena_ && p.vs->numero == kQuadEscenaVs && ps && ps->numero == kQuadEscenaPs) {
+    if (sin_z_quad_escena_ && p.vs->shader->huella == kHuellaQuadEscenaVs && ps && ps->shader->huella == kHuellaQuadEscenaPs) {
       control_profundidad_clave &= ~UINT32_C(0x4);  // z_write = 0
       ++quad_escena_sin_z_;
     }
@@ -6248,6 +6255,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     diag_omitir_ps_texto_ = REXCVAR_GET(cod2_nativo_diag_omitir_ps);
     diag_vertices_repetidos_ = REXCVAR_GET(cod2_nativo_diag_vertices_repetidos);
     dedupe_activo_ = REXCVAR_GET(cod2_nativo_dedupe_vertices);
+    dedupe_prefijos_ = REXCVAR_GET(cod2_nativo_dedupe_vertices_prefijos);
     dedupe_paranoico_ = REXCVAR_GET(cod2_nativo_dedupe_paranoico);
     vertices_base_cero_ = REXCVAR_GET(cod2_nativo_vertices_base_cero) && !vertices_base_cero_apagado_;
     diag_estadisticas_dibujo_ = REXCVAR_GET(cod2_nativo_estadisticas_por_dibujo_s) > 0;
@@ -6916,6 +6924,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     e.bytes_vertices = bytes_vertices_;
     e.dedupe_aciertos = dedupe_.aciertos();
     e.dedupe_bytes = dedupe_.bytes_ahorrados();
+    e.dedupe_prefijos_bytes = dedupe_.bytes_prefijos();
     e.dedupe_colisiones = dedupe_.colisiones();
     e.bytes_indices = bytes_indices_subidos_;
     e.samplers = samplers_preparados_;
@@ -11199,6 +11208,16 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     if (!subida || !textura.subir) {
       return subida != VK_NULL_HANDLE;
     }
+    // A changing texture can be uploaded again before its initial bind is collected (cod2_018.log:
+    // "indice de textura en vuelo incoherente (0 de 4)"). Finish its first deferred copy before
+    // reserving more staging space; its pending-copy flag is valid lifecycle state, not index damage.
+    // Keep AplazarCopia's index/pointer guard intact. Check: tools/comprobar_enlaces_texturas.py.
+    if (textura.en_vuelo) {
+      const size_t indice = size_t(textura.en_vuelo) - 1;
+      if (indice < en_vuelo_.size() && en_vuelo_[indice].textura == &textura && en_vuelo_[indice].copia) {
+        RecogerEnlaces(true);
+      }
+    }
     VkDeviceSize offset;
     /*
      * If the hash thread prepares it, its data does not exist yet: its space is reserved (same size, same
@@ -13982,8 +14001,10 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   // to 2.0 Mtexels per frame of them.
   bool pase_sin_profundidad_log_ = false;
   // cod2_nativo_sin_z_quad_escena: the shader pair of the draw that writes the scene depth, and its count.
-  static constexpr uint32_t kQuadEscenaVs = 353;
-  static constexpr uint32_t kQuadEscenaPs = 620;
+  // Container fingerprints of VS n353 / PS n620 in the old library. Adding movie shaders reorders
+  // library indices, so draw behavior must use content identity rather than a position in that file.
+  static constexpr uint64_t kHuellaQuadEscenaVs = 0x4A60410FBF8FF45Aull;
+  static constexpr uint64_t kHuellaQuadEscenaPs = 0x83591529CF143F4Cull;
   const bool sin_z_quad_escena_ = REXCVAR_GET(cod2_nativo_sin_z_quad_escena);
   uint64_t quad_escena_sin_z_ = 0;
   // cod2_nativo_formatos_extra: k_32_FLOAT accepted as a colour render target. Init-only, so it is read once.
@@ -14774,6 +14795,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   // Deduplication of vertex uploads within the frame.
   DedupeVertices dedupe_;
   bool dedupe_activo_ = true;
+  bool dedupe_prefijos_ = true;
   uint32_t dedupe_sinc_vista_ = 0;  // last value seen of g_sincronizaciones_anillo
   // cod2_nativo_dedupe_paranoico (see the cvar). Read once per frame; the counters for the log.
   bool dedupe_paranoico_ = false;

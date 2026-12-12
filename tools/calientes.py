@@ -27,7 +27,12 @@ places those functions at the start of .text. Two things about that:
     addresses produces no error and no effect at all - which is exactly the state this file was left in.
   - Each function is written under both of its names, `sub_X` and `__imp__sub_X`, when the ELF has both. See
     variantes() below for why one is not enough.
-  - Only as many entries are written as the script already had, so that the size of the hot region does not
+  - Each name is written twice: `*(.text.<sym>)` and `*(.text.hot.<sym>)`. A profile-guided build applies
+    -freorder-functions, which files the code of the profile-hot functions under `.text.hot.<sym>`; a script
+    that only names the plain section leaves the hottest functions of a PGO build unmatched, and the linker
+    says nothing (AGENTS.md trap 1). The 2026-10-25 PGO build had 303 of its 1015 listed functions in that
+    state before this was fixed; tools/comprobar_orden.py now knows both prefixes.
+  - Only as many functions are written as the script already had, so that the size of the hot region does not
     change: the point is to put the right functions there, not more of them.
 
 The preamble of the existing script (crt0 and the assembly functions that have no section of their own, matched by
@@ -100,7 +105,17 @@ if len(sys.argv) == 5:
         corte = m.end()
     cabecera, cierre = texto[:corte], texto[texto.rindex('}'):]
     # What the script already ordered. Keeping the same count keeps the size of the hot region as it was.
-    cuantos = len(re.findall(r'^  \*\(\.text\.', texto, re.M))
+    # The count is FUNCTIONS, not pattern lines: each function is written as up to four patterns
+    # (`sub_X` and `__imp__sub_X`, each plain and `.text.hot.`), and `puestas` below counts functions.
+    vistos = re.findall(r'^  \*\(\.text\.(?!hot\.)([^()]+)\)[ \t]*$', texto, re.M)
+    cuantos = 0
+    anterior = None
+    for n in vistos:
+        if anterior is not None and (n == '__imp__' + anterior or anterior == '__imp__' + n):
+            anterior = None
+            continue
+        cuantos += 1
+        anterior = n
     definidos = set(subprocess.run([NM, '--defined-only', ELF], capture_output=True, text=True).stdout.split())
     elegidas = []
     puestas = 0
@@ -114,7 +129,10 @@ if len(sys.argv) == 5:
             if v in definidos and v not in elegidas:
                 elegidas.append(v)
     assert elegidas, 'ningun simbolo de la lista existe en el ELF: se estaria comparando contra otro binario'
+    # Each symbol is asked for under both section names a compiler can give it: the plain one, and the
+    # `.text.hot.` one that -freorder-functions produces in a profile-guided build (see the header).
+    patrones = '\n'.join(l for f in elegidas for l in (f'  *(.text.hot.{f})', f'  *(.text.{f})'))
     open(ORDEN, 'w', encoding='utf-8', newline='\n').write(
-        cabecera.rstrip('\n') + '\n' + '\n'.join(f'  *(.text.{f})' for f in elegidas) + '\n' + cierre)
+        cabecera.rstrip('\n') + '\n' + patrones + '\n' + cierre)
     print(puestas, 'functions of', cuantos, 'written to', ORDEN, 'as', len(elegidas), 'entries',
           '(%d of the list had no symbol in this ELF)' % (len(lista) - len([f for f in lista if f in definidos])))

@@ -235,10 +235,9 @@ void BuilderContext::emit_function_call(uint32_t address) {
         return;
       }
 
-      // An SEH funclet runs on its owner's frame and reads whatever non-volatiles
-      // the owner left live, so hand it the localized copies through ctx and take
-      // them back afterwards. Only registers already localized here can be live at
-      // this point, so that set is the whole live-in the funclet can see.
+      // An SEH funclet runs on its owner's frame and reads the owner's live
+      // registers through ctx. Hand it the localized copies and take them back
+      // afterwards when the caller continues.
       if (targetFn->sharesRegisters() && localizesAnything()) {
         emitCtx.reference(name);
         // A bl comes back here and the caller goes on with its registers; a b (tail
@@ -320,9 +319,8 @@ void BuilderContext::emit_call_sharing_registers(const std::string& call, bool c
     println("{}{}", indent, call);
     return;
   }
-  // Every register the callee may read: those this function has localized so far. A
-  // fragment reads what its owner set up, and the owner set it up before jumping. Copying
-  // only those keeps the cost down on indirect tail jumps, which all go through here.
+  // Transfer the locals discovered at this emission point. This is an emission-order
+  // set, not a CFG live-in analysis; later blocks may use additional locals.
   std::vector<std::string> regs;
   for (size_t i = 14; i < 32; ++i)
     if (locals.r[i])
@@ -350,8 +348,7 @@ void BuilderContext::emit_call_sharing_registers(const std::string& call, bool c
     println("{}\tconst auto s_{} = ctx.{}; ctx.{} = {};", indent, reg, reg, reg, reg);
   println("{}\t{}", indent, call);
   for (const auto& reg : regs) {
-    const bool back = copyBack && (reg[0] == 'r' || reg[0] == 'f' || reg[0] == 'v');
-    if (back)
+    if (copyBack)
       println("{}\t{} = ctx.{};", indent, reg, reg);
     println("{}\tctx.{} = s_{};", indent, reg, reg);
   }

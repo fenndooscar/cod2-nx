@@ -430,8 +430,16 @@ REXCVAR_DEFINE_BOOL(cod2_nativo_anillo_nucleo_exclusivo, false, "COD2",
                     "demas (mascara exclusiva). Es el pin de verdad. Ojo: si ese nucleo se satura, el "
                     "anillo se queda sin correr; mira las migraciones/s del log, que deben caer a 0");
 REXCVAR_DEFINE_INT32(cod2_nativo_espera_regmem_us, 1000, "COD2",
-                     "Renderizador nativo: pausa entre sondeos de WAIT_REG_MEM en microsegundos (en la "
-                     "Switch es exacta; en Windows, por debajo de 1000 solo se cede el turno)");
+                     "Renderizador nativo: pausa entre sondeos de WAIT_REG_MEM, en microsegundos, una vez "
+                     "agotado el sondeo sin dormir de cod2_nativo_espera_regmem_giro_us. Esa pausa es el "
+                     "error maximo con que se responde a la espera, asi que bajarla afina la respuesta; "
+                     "100 es el valor a probar en el A/B (ver docs/optimizing-cod2.md), pero no se cambia "
+                     "por defecto sin medir si la Switch redondea el nanosleep al tick");
+REXCVAR_DEFINE_INT32(cod2_nativo_espera_regmem_giro_us, 50, "COD2",
+                     "Renderizador nativo: cuanto tiempo, en microsegundos, se sondea WAIT_REG_MEM sin "
+                     "dormir antes de la primera pausa. Casi todas las esperas se cumplen solas, y dormir "
+                     "desde el primer fallo costaba una pausa entera por paquete. 0 restaura el "
+                     "comportamiento anterior, que dormia desde el principio");
 REXCVAR_DEFINE_INT32(cod2_nativo_diag_fotograma_s, 0, "COD2",
                      "Renderizador nativo: pasados estos segundos, anota en el log cada dibujo y "
                      "cada copia de un fotograma entero (0 = no; solo pruebas)");
@@ -2014,6 +2022,7 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
         const auto inicio_regmem = Reloj::now();  // for the "[tiron]" line
         const auto limite = inicio_regmem + kEsperaRegMemMax;
         uint32_t vueltas = 0;
+        uint32_t giro = 0;  // spin turns since the last clock read; see the poll below
         /*
          * THE DEFERRED VERTEX COPIES HAVE TO BE DONE *BEFORE* THIS WAIT IS ANSWERED.
          *
@@ -2063,9 +2072,47 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
             }
             break;
           }
-          const int32_t pausa_us = REXCVAR_GET(cod2_nativo_espera_regmem_us);
-          rex::thread::Sleep(std::chrono::microseconds(pausa_us > 50 ? pausa_us : 50));
-          ++vueltas;
+          /*
+           * DO NOT SLEEP ON THE FIRST MISS.
+           *
+           * This used to Sleep(cod2_nativo_espera_regmem_us = 1000 us) from the very first miss, and on
+           * Horizon a nanosleep rounds up to the next tick, so a poll satisfied a microsecond later paid a
+           * whole millisecond in which the ring thread - the thread the FPS verdict names as the wall - did
+           * nothing.
+           *
+           * How much that is, exactly, from switch-logs/pgo-logs (2024-01-22, build 34EB9925, the interval
+           * ending 21:27:58): `WAIT_REG_MEM: memoria 1F33FFE6 ... 508 esperas, 2538 vueltas` and
+           * `registro 00000A31 ... 17343 esperas, 0 vueltas`. So only 508 of 18359 waits ever looped - 2.8 %,
+           * about 2.3 per frame, ~5 ms each - and 2538 sleeps of 1 ms is 220.0 ms/s, i.e. 10.1 ms of a 45.9 ms
+           * frame. The quantum can overshoot a wait by up to 1 ms, so what is recoverable here is bounded by
+           * roughly 2 ms/frame, and this change claims no more than that.
+           *
+           * It is NOT the whole of `op 3C 521.9 ms/s`: that bucket also wraps destinos_->EsperarSubidas(),
+           * which is the ring doing the vertex copy thread's work (~296 ms/s). Do not read this comment as an
+           * argument that the poll is the frame.
+           *
+           * So: poll for cod2_nativo_espera_regmem_giro_us without leaving the thread first, and sleep only
+           * after that. A register read is a load from a table and a memory poll is a TranslatePhysical plus a
+           * 4-byte load - tens of nanoseconds a turn - so the clock is read once every 32 turns rather than
+           * every turn. A wait that is genuinely blocked still reaches the sleep, so no core is burned and the
+           * 200 ms cap is unchanged. `vueltas` keeps its old meaning, one round per actual pause, which is what
+           * the "N esperas, M vueltas" line prints; 0 in the cvar restores the previous behaviour for an A/B.
+           */
+          const int32_t giro_us = REXCVAR_GET(cod2_nativo_espera_regmem_giro_us);
+          bool dormir;
+          if (giro_us <= 0) {
+            dormir = true;
+          } else if (++giro < 32) {
+            dormir = false;
+          } else {
+            giro = 0;
+            dormir = Reloj::now() >= inicio_regmem + std::chrono::microseconds(giro_us);
+          }
+          if (dormir) {
+            const int32_t pausa_us = REXCVAR_GET(cod2_nativo_espera_regmem_us);
+            rex::thread::Sleep(std::chrono::microseconds(pausa_us > 50 ? pausa_us : 50));
+            ++vueltas;
+          }
         }
         /*
          * The guest has just waited for the GPU. It is the only point where it may legally rewrite
@@ -3543,28 +3590,9 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
     return huella_vs_;
   }
 
-  // Which of the record's four words is the number the ring reads as `VGT_DRAW_INITIATOR >> 16`, per function.
-  // These are not the inherited meanings: CoD2's hook fills the record from its own argument struct and puts
-  // the index count in args[2] for BOTH of the functions it produces (docs/gancho-dibujos-cod2.md §3.4, §5).
-  // The inherited arms read args[3] for kIndexados and args[1] for kVerticesUP, which are the other game's
-  // argument orders; had they stayed, every record would have failed the count check and every draw would
-  // have fallen back to UsarIdentidadDelAnillo with no error anywhere.
-  //
-  // kVertices and kVerticesUP are kept because the enum has them and the ring switches on it, but CoD2's draw
-  // hook never produces them: the only draw shape this game has is indexed. The arms are marked dead rather
-  // than left to look meaningful.
-  static uint32_t CuentaDelRegistro(const RegistroDibujo& r) {
-    switch (r.funcion) {
-      case FuncionDibujo::kIndexados:
-      case FuncionDibujo::kIndexadosUP:
-        return r.args[2];  // index count = primitive count * 3 (the hook's own arithmetic, §5)
-      case FuncionDibujo::kVertices:    // never produced by this game's hook
-        return r.args[2];
-      case FuncionDibujo::kVerticesUP:  // never produced by this game's hook
-      default:
-        return r.args[2];
-    }
-  }
+  // All hook shapes store the emitted count in args[2]: indices for the indexed writers, vertices
+  // for BeginVertices. This is exactly VGT_DRAW_INITIATOR >> 16, including the movie's four vertices.
+  static uint32_t CuentaDelRegistro(const RegistroDibujo& r) { return r.args[2]; }
 
   /*
    * The object generation used to be read four times per draw (twice in ShadersCoherentes and
@@ -4632,8 +4660,8 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
                                                       d.bytes_iguales_anterior, d.ns_hash_vertices,
                                                       d.texels_pases};
         // Deduplication of vertex uploads within the frame.
-        const std::array<uint64_t, 3> dedupe = {d.dedupe_aciertos, d.dedupe_bytes,
-                                                d.dedupe_colisiones};
+        const std::array<uint64_t, 4> dedupe = {d.dedupe_aciertos, d.dedupe_bytes,
+                                                d.dedupe_colisiones, d.dedupe_prefijos_bytes};
         const auto ddelta = [&](size_t i) { return dedupe[i] - dedupe_previos_[i]; };
         const auto delta = [&](size_t i) { return contadores[i] - contadores_previos_[i]; };
         COD2_INFORME_SEGUN(diferir_informe, "[nativo] C6 contadores: pases {} envios por subida llena {} ({:.1f} ms) "
@@ -4645,13 +4673,14 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
                     cronometrados ? double(delta(8)) / 1e6 * double(grabados) / double(cronometrados) : 0.0);
         if (presentados_intervalo) {
           COD2_INFORME_SEGUN(diferir_informe, "[nativo] C6 vertices sin repetir: {} enlaces reaprovechados, {:.2f} MB que "
-                      "NO se han copiado ({:.2f} MB por fotograma, {:.0f} % de los subidos){}",
+                      "NO se han copiado ({:.2f} MB por fotograma, {:.0f} % de los subidos); prefixes {:.2f} MB{}",
                       ddelta(0), double(ddelta(1)) / 1048576.0,
                       double(ddelta(1)) / 1048576.0 / double(presentados_intervalo),
                       delta(3) + ddelta(1)
                           ? 100.0 * double(ddelta(1)) / double(delta(3) + ddelta(1))
                           : 0.0,
-                      ddelta(2) ? fmt::format("; *** {} COLISIONES: la tabla se queda corta ***",
+                      double(ddelta(3)) / 1048576.0,
+                       ddelta(2) ? fmt::format("; *** {} COLISIONES: la tabla se queda corta ***",
                                               ddelta(2))
                                 : "");
         }
@@ -5174,7 +5203,7 @@ class SistemaGraficoNativo final : public rex::system::IGraphicsSystem {
   uint64_t descarte_con_previo_ = 0;
   uint64_t descarte_sin_previo_ = 0;
   std::array<uint64_t, 20> contadores_previos_{};
-  std::array<uint64_t, 3> dedupe_previos_{};  // "C6 contadores"
+  std::array<uint64_t, 4> dedupe_previos_{};  // "C6 contadores"
   std::array<uint64_t, kGpuCategorias> texels_categoria_previos_{};  // "C6 area abierta"
   std::array<uint64_t, kGpuCategorias> pases_categoria_previos_{};
   uint64_t dibujos_ps_inutil_previos_ = 0;
