@@ -1,5 +1,6 @@
 #!/bin/bash
-# Incremental build of mesa-switch from the MSYS2 MINGW64 shell, after a first full build with build-unified.sh.
+# Incremental build of mesa-switch from the MSYS2 CLANG64 shell (the environment with ninja and meson on PATH), after a
+# first full build with build-unified.sh.
 # Runs ninja on builddir-unified and installs only what changed.
 #
 #   MESA=/c/src/mesa-switch DEVKITPRO=/c/devkitPro ./build_mesa_msys2.sh

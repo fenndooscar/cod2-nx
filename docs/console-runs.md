@@ -1,5 +1,7 @@
 # Console runs: sessions, frame times and the training dumps
 
+The protocol for a new A/B is [ab-testing.md](ab-testing.md); this page records what the existing logs prove.
+
 A record of what the console evidence in `switch-logs/` proves, with the log line behind every number. The console
 clock reads 2024-01-xx (the artifacts are from 2026-10-17), so timestamps order events inside a launch and are not
 dates. Terms are defined in the [glossary](glossary.md); the measurement rules are [measuring.md](measuring.md)'s.

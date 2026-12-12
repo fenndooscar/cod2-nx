@@ -181,6 +181,28 @@ looks stuck or stretched, `cod2_nativo_cache_vertices = false` and `cod2_nativo_
 copying every draw. mw2nx measured +5.4 % for the vertex cache and +1.1 % for the index cache on the console; CoD2's
 own A/B has not been run.
 
+### Finding a writer the stamps miss
+
+When the log says `cache de geometria: <physical> (<bytes>) cambio sin marca de escritura`, the range changed but no
+writer stamped it, and the guard does not say who wrote. A diagnostic build does: configure the app tree once with
+`-DCOD2_WATCH_STORES=ON` (the same `-S app -B app/out/sw8` arguments `tools/build.ps1` uses; the CMake cache keeps the
+option, so later builds through the script stay instrumented), then start the game and set the range from the console
+or in `cod2.toml`:
+
+```
+cod2_nativo_vigilar_base = 0x1DB22000   # guest address, or the physical the warning printed (console: decimal)
+cod2_nativo_vigilar_kb   = 1536         # size of the range in KB; 0 = off
+```
+
+The range is split into 1024 equal slices, and the first store into each slice logs one `[nativo] vigilancia de
+escrituras` line with the guest and physical address, the store's size, the guest's `lr` and the host `pc` of the
+instruction that stored. On the PC build `logs/simbolos.csv` (`tools/pc/direccion.py`) turns `pc` into the generated
+`sub_XXXXXXXX`; on the console, subtract the image base and look it up in the ELF. `stvx`/`stwcx` (a 16-byte VMX store
+and the reservation store, through `REX_RAW_ADDR`, which the loads share) and native writes are not covered; the CRT
+hooks' stamps still see those.
+Turn it off by setting `cod2_nativo_vigilar_kb = 0` (one atomic load per store remains) or by configuring with
+`-DCOD2_WATCH_STORES=OFF`, which removes the block from the generated code's precompiled header.
+
 ### Guards that check themselves
 
 Some changes depend on recognizing a draw, a shader or a render pass by its signature. They switch on in three stages,

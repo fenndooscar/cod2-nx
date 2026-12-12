@@ -6,9 +6,9 @@
 > driver, the build options — is the same machinery this port uses, so they are worth reading in full. But every
 > address, every hook, every measured number and every edition list in them belongs to that other game. Read them as
 > a guide to how the port works, not as a description of Call of Duty 2. See the [README](../README.md) for the state
-> of this port. The two exceptions are [optimizing-cod2.md](optimizing-cod2.md) and
-> [console-runs.md](console-runs.md), which were written for this port and describe Call of Duty 2, not the other
-> game.
+> of this port. The exceptions are [optimizing-cod2.md](optimizing-cod2.md), [console-runs.md](console-runs.md),
+> [ab-testing.md](ab-testing.md) and [localizacion-registros.md](localizacion-registros.md), which were written for
+> this port and describe Call of Duty 2, not the other game.
 
 ## Start here
 
@@ -55,6 +55,7 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | [native-renderer.md](native-renderer.md) | How the port draws the game with Vulkan |
 | [shaders.md](shaders.md) | How the game's shaders are translated, and what had to be fixed |
 | [toolchain.md](toolchain.md) | How the game's code is translated and compiled, and the build options that make it faster |
+| [localizacion-registros.md](localizacion-registros.md) | The gate on the four "as local" codegen flags: what is measured, what blocks each one, and how to run the checks |
 | [mesa.md](mesa.md) | The graphics driver and this port's changes to it |
 | [platform-notes.md](platform-notes.md) | Things about the Switch system that cost a lot of time to find out |
 | [audio-and-video.md](audio-and-video.md) | The game's audio and cutscenes on the Switch |
@@ -64,3 +65,5 @@ This is the path the game follows, from the Xbox 360 disc to the Switch screen:
 | [performance-history.md](performance-history.md) | How the frame rate went from a few FPS to about 30, step by step |
 | [optimizing-cod2.md](optimizing-cod2.md) | The CoD2 optimization transfer: checked D3D/CRT changes, the register-localization gates, and the profile-guided build |
 | [console-runs.md](console-runs.md) | What the console logs prove: the native sessions and frame times, the PGO training dumps, and the stale crash dumps |
+| [ab-testing.md](ab-testing.md) | The console A/B protocol: the four codegen variants, the matched run, and how to read the comparison |
+| [forwarder.md](forwarder.md) | The forwarder and core 3: where the CPU mask comes from, the NPDM, and the two ways to install it |

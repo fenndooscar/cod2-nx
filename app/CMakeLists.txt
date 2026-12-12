@@ -26,6 +26,10 @@ set(COD2_SOURCES
     # Write stamps for guest physical memory: what lets the renderer keep persistent GPU copies of geometry
     # without reading the bytes again. Fed by the CRT hooks above; see src/cod2_paginas_escritura.h.
     src/cod2_paginas_escritura.cpp
+    # Diagnostic build only (COD2_WATCH_STORES): the first generated-code store into each slice of a watched guest
+    # range, logged with its writer, which is what the geometry cache's missing write stamps need to name. The
+    # range comes from cvars; see src/cod2_vigilancia_escrituras.h. Compiles to nothing at run time when off.
+    src/cod2_vigilancia_escrituras.cpp
     # Scalar dirty-register runs, checked against CoD2's original emitter before applying.
     src/cod2_d3d_registros_nativo.cpp
     # Profile dump of the instrumented build for PGO (COD2_PGO=generar; empty otherwise).
@@ -138,11 +142,20 @@ rexglue_setup_target(cod2 GPU_PLUGINS xenos)
 # is always part of the generated code's PCH so that the macro exists either way; the option only
 # changes the macros. tools/build.ps1 passes ON unless COD2_GUEST_MEMORY_PLAIN=0 is in the environment.
 option(COD2_GUEST_MEMORY_PLAIN "Generated code: plain guest loads and stores, with compiler barriers" OFF)
+# Diagnostic: with COD2_WATCH_STORES the generated code's guest stores also check one watched guest range and log
+# the first store into each of its 1024 slices, with the guest address, ctx.lr and the host return address
+# (src/cod2_memoria_invitado.h, src/cod2_vigilancia_escrituras.h). It names the writer that cache_geometria's
+# "cambio sin marca de escritura" warning cannot see. Never in a release: it wraps every store. OFF removes the
+# block from the precompiled header of the generated code entirely.
+option(COD2_WATCH_STORES "Diagnostic: log the first generated-code store into each region of a watched guest range" OFF)
 if(TARGET cod2_recomp)
     target_precompile_headers(cod2_recomp PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/cod2_memoria_invitado.h")
     if(COD2_GUEST_MEMORY_PLAIN)
         target_compile_definitions(cod2_recomp PRIVATE COD2_GUEST_MEMORY_PLAIN=1)
+    endif()
+    if(COD2_WATCH_STORES)
+        target_compile_definitions(cod2_recomp PRIVATE COD2_WATCH_STORES=1)
     endif()
 endif()
 

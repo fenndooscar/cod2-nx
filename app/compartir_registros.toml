@@ -1,0 +1,205 @@
+# ============================================================================
+#  COD2 Recomp - CANDIDATE share_registers list for the "as local" flags
+#
+#  NOT ENABLED, NOT INCLUDED ANYWHERE. app/cod2_manifest.toml does not list this
+#  file and app/overrides.toml is untouched, so the code generator never reads
+#  it: the four flags stay commented out there and the generated code is the
+#  same with or without this file. Nothing here has run on the console.
+#
+#  What it is for. With cr_as_local / non_volatile_as_local the condition
+#  register, r14-r31, f14-f31 and v64-v127 become local C++ variables of each
+#  generated function. A function that reads one of them before writing it gets
+#  zero instead of the value PowerPC code would see, and a function that another
+#  one jumps into with the registers already set gets zero instead of the
+#  parent's registers. share_registers makes such a function keep its registers
+#  in ctx and makes the branch or call pass them through ctx (the SDK's
+#  emit_call_sharing_registers). The mechanism and the two failure modes are in
+#  docs/toolchain.md, "Registers as C++ locals"; the gate is in
+#  docs/localizacion-registros.md.
+#
+#  How this list was derived (2026-12-12, the tree in app/generated/default):
+#    - tools/comprobar_flujo_cr.py found the only condition-register inputs the
+#      analyzer can see in this game: one site in 0x820EF8F8 (cr6) and the 28
+#      incoming mfcr bit reads of the game's setjmp, 0x8229F930.
+#    - the non-volatile list is the "reads a register before writing it" dataflow
+#      of the inherited tools/read_before_write.py (mw2nx), run on a copy of this
+#      tree with the `ctx.` prefix stripped from the registers the flags would
+#      localize (that is what the code looks like with the flags on) and with
+#      `__imp__` removed from the call sites tools/llamadas_directas.py rewrote.
+#      It reports 72 functions; the how-it-is-entered note of each entry comes
+#      from the guest instruction comment above the call site (`// bl 0x...`,
+#      `// b 0x...`, `// bXX crY,0x...`, `// bctr`). tools/lee_antes.py, which does
+#      the same lexically and without a CFG, lists 84. 4,436 other functions only
+#      store the register to their frame first (a prologue save, harmless).
+#
+#  It is a candidate list, not proof. Before merging it into app/overrides.toml
+#  under [functions], at least:
+#    1. enable ONE flag only, cr_as_local first, and run
+#       python tools/setjmp_locales.py --verify after the codegen that follows:
+#       a setjmp site whose function has register locals must be protected, or a
+#       longjmp silently restores only ctx (4 of the 19 sites need it today, see
+#       docs/localizacion-registros.md);
+#    2. look at python tools/comprobar_flujo_cr.py by hand; it does not pass on
+#       this code and cannot, because 11,183 functions are unresolved to it;
+#    3. expect the list to change: it is tied to this generation, and the emitter
+#       hands over the locals it has *declared so far at that call site* (an
+#       emission-order set, not a liveness analysis), so a runtime A/B is the only
+#       real check.
+#
+#  The 22 commented addresses at the bottom cannot take share_registers yet; the
+#  reason is the same for all of them and is written above each group.
+# ============================================================================
+
+[functions]
+
+# ----------------------------------------------------------------------------
+#  cr_as_local
+#
+#  0x820EF8F8 reads cr6 in `if (ctx.cr6.lt) return;` (loc_820EF98C) on a path no
+#  statement of the function writes it on: the jump table sends case 21
+#  (cod2_recomp.20.cpp:3740) to loc_820EF984 and from there to loc_820EF98C, and
+#  the cmplwi cr6 that sets it exists only on the case 13/14 paths. On the 360 the
+#  value is the caller's CR6. No generated code calls the function (grep for
+#  `sub_820EF8F8(ctx, base)` finds nothing, with or without the `__imp__`
+#  prefix), so only an indirect call can reach it - which is exactly why it
+#  cannot be proven dead. share_registers keeps cr in ctx, so the read is the
+#  caller's once the caller syncs.
+#
+#  0x8229F930 is the game's own setjmp (setjmp_address in app/overrides.toml).
+#  Its body packs the 32 condition bits into r4 with one mfcr and stores them at
+#  buffer+304, next to f14-f31 (0..136), r1 (144), r13 (152), r14-r31 (160..296)
+#  and LR (308). 28 of those bits - cr1..cr7, four each - are read before anything
+#  in the function writes them. A setjmp captures the registers it is handed, so
+#  it must never be localized. Every direct `bl 0x8229F930` became ppc_setjmp, so
+#  no generated code calls this body today; it is listed for the day one does.
+#  (Merging this entry with the existing setjmp_address is untested: the codegen
+#  turns the call sites into ppc_setjmp before it looks at share_registers.)
+# ----------------------------------------------------------------------------
+"0x820EF8F8" = { share_registers = true }  # cr6 at `if (cr6.lt) return;`, no writer in the function; no call site (indirect only)
+"0x8229F930" = { share_registers = true }  # cr1-cr7 (28 mfcr bit reads), f14-f31 and r14-r31 before any write; the game's setjmp, no call site (indirect only)
+
+# ----------------------------------------------------------------------------
+#  non_volatile_as_local - the registers arrive from the parent
+#
+#  Each of these reads r14-r31 (or f14-f31) before writing it and is entered by a
+#  branch (a conditional branch, a jump-table case, or a `b`), not by a call with
+#  its own frame: the value is the parent's. With the registers localized the
+#  parent's values are not in ctx when the branch lands, and the function reads
+#  zeros. This is the failure that in the fork hung the game at the video
+#  (sub_826E724C did bctrl with ctr = 0) and, in the entries below that store
+#  through the register, the one that corrupts guest memory silently.
+# ----------------------------------------------------------------------------
+"0x822E4EB0" = { share_registers = true }  # r24 r25 r31, first read `REX_STORE_U8(r31.u32 + 0, r24.u8);`; conditional tail branch from sub_822E4B60
+"0x822FC33C" = { share_registers = true }  # r28 r31, first read `ctx.r4.u64 = r31.u64;`; jump-table case in sub_822FBBD8
+"0x82310B30" = { share_registers = true }  # r20 r23 r31, first read `ctx.r11.u64 = REX_LOAD_U32(r31.u32 + 12);`; jump-table case in sub_8230FA18
+"0x8231F8B0" = { share_registers = true }  # r29 r31, first read `REX_STORE_U32(r29.u32 + 0, r31.u32);`; conditional tail branch from sub_8231F5D0
+"0x823206B0" = { share_registers = true }  # r31, first read `ctx.r3.u64 = r31.u64;`; jump-table case in sub_823203C0
+"0x82324200" = { share_registers = true }  # r30 r31, first read `ctx.r4.u64 = r31.u64;`; jump-table case in sub_823240D8
+"0x8232ED08" = { share_registers = true }  # r31, first read `r31.u64 = REX_LOAD_U32(r31.u32 + 4);`; jump-table case in sub_8232EB70
+"0x82354604" = { share_registers = true }  # r31, first read `ctx.r5.u64 = REX_LOAD_U32(r31.u32 + 108);`; conditional tail branch from sub_82354318
+"0x82368AF4" = { share_registers = true }  # r30 r31, first read `REX_STORE_U8(r30.u32 + 0, ctx.r6.u8);`; jump-table case in sub_823686A8
+"0x823C0904" = { share_registers = true }  # r30 r31, first read `ctx.r5.u64 = REX_LOAD_U32(r30.u32 + r31.u32);`; jump-table case in sub_823C0428
+"0x8243B064" = { share_registers = true }  # r26 r27 r30 r31, first read `ctx.r4.u64 = r30.u64;`; conditional branch and jump-table case in sub_8243AC30
+"0x82441F8C" = { share_registers = true }  # r31, first read `ctx.r3.u64 = r31.u64;`; jump-table case in sub_82441E88
+"0x82450EDC" = { share_registers = true }  # r31, first read `ctx.r3.u64 = r31.u64;`; jump-table case in sub_82450DE0
+"0x82477C80" = { share_registers = true }  # r31, first read `ctx.r3.u64 = r31.u64;`; jump-table case in sub_82477AB8
+"0x8247F300" = { share_registers = true }  # r18 r31, first read `ctx.r8.u64 = REX_LOAD_U32(r31.u32 + 28);`; conditional tail branch from sub_8247ED50
+"0x824840A4" = { share_registers = true }  # r31, first read `ctx.r5.u64 = REX_LOAD_U32(r31.u32 + 16);`; conditional tail branch from sub_82483E58
+
+# ----------------------------------------------------------------------------
+#  non_volatile_as_local - called with bl, and the caller primes the register
+#
+#  These are fragments of split functions (mostly 0x8229Bxxx-0x822Bxxxx) that save
+#  r30/r31, use them, and reload them; the value they use is the caller's.
+#  0x8229B564 is the shortest example: it does `std r30,-16(r1)`, never writes
+#  r30, and passes it to sub_8229C420 as the first argument, and its caller sets
+#  r12 to the parent frame (`addi r12,r31,144`) right before the bl. None of them
+#  calls __savegprlr/__restgprlr, so the copy-back of emit_call_sharing_registers
+#  is safe here.
+# ----------------------------------------------------------------------------
+"0x822911D4" = { share_registers = true }  # r22 r27, first read `cr6.compare<uint32_t>(r22.u32, 0, xer);`; called with bl from sub_822909B0
+"0x82291B8C" = { share_registers = true }  # r24, first read `ctx.r3.u64 = REX_LOAD_U32(r24.u32 + 1408);`; called with bl from sub_82291228,sub_82291B30
+"0x82291E58" = { share_registers = true }  # r26 r30, first read `cr6.compare<uint32_t>(r26.u32, 0, xer);`; called with bl from sub_82291C00
+"0x822920D8" = { share_registers = true }  # r30, first read `ctx.r3.u64 = REX_LOAD_U32(r30.u32 + 1408);`; called with bl from sub_82291EA8,sub_82292090
+"0x82292970" = { share_registers = true }  # r21, first read `ctx.r3.u64 = REX_LOAD_U32(r21.u32 + 1408);`; called with bl from sub_82292130,sub_822927B0
+"0x8229B044" = { share_registers = true }  # r28 r29, first read `ctx.r11.u64 = __builtin_rotateleft64(r28.u32 | (r28.u64 << 32), 2) & 0xFFFFFFFC;`; called with bl from sub_8229AED0
+"0x8229B16C" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229B0B0
+"0x8229B564" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229B480
+"0x8229B700" = { share_registers = true }  # r28, first read `ctx.r3.u64 = r28.u64;`; called with bl from sub_8229B5A8
+"0x8229BA34" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229B950
+"0x8229BC1C" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229BB48
+"0x8229BDFC" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229BD18
+"0x8229CB84" = { share_registers = true }  # r28, first read `cr6.compare<int32_t>(r28.s32, 0, xer);`; called with bl from sub_8229CA58
+"0x8229CF64" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_8229CEA0
+"0x822A91A8" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822A90C0
+"0x822A962C" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822A94D0
+"0x822A97C0" = { share_registers = true }  # r27, first read `ctx.r3.u64 = r27.u64;`; called with bl from sub_822A9670
+"0x822A9A38" = { share_registers = true }  # r30, first read `ctx.r3.u64 = REX_LOAD_U32(r30.u32 + 80);`; called with bl from sub_822A9928
+"0x822AA7FC" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822AA6A0
+"0x822AAA54" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822AA8F8
+"0x822AACB8" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822AAB78
+"0x822ADF6C" = { share_registers = true }  # r31, first read `r27.u64 = REX_LOAD_U32(r31.u32 + 164);`; called with bl from sub_822ADE18
+"0x822AE61C" = { share_registers = true }  # r28, first read `cr6.compare<int32_t>(r28.s32, 0, xer);`; called with bl from sub_822AE358
+"0x822B326C" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822B31B8
+"0x822B35FC" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822B34A0
+"0x822B38F8" = { share_registers = true }  # r31, first read `ctx.r3.u64 = REX_LOAD_U32(r31.u32 + 148);`; called with bl from sub_822B3830
+"0x822B3B78" = { share_registers = true }  # r31, first read `r26.u64 = REX_LOAD_U32(r31.u32 + 84);`; called with bl from sub_822B3960
+"0x822B3CE8" = { share_registers = true }  # r30, first read `xer.ca = (r30.s32 < 0) & ((r30.u32 & 0x1F) != 0);`; called with bl from sub_822B3BC0
+"0x822B4490" = { share_registers = true }  # r30, first read `ctx.r3.u64 = REX_LOAD_U32(r30.u32 + 0);`; called with bl from sub_822B4368
+"0x822BCFA8" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822BCE10
+"0x822BD2D4" = { share_registers = true }  # r30, first read `ctx.r3.u64 = r30.u64;`; called with bl from sub_822BD188
+
+# ----------------------------------------------------------------------------
+#  non_volatile_as_local - nothing in the generated C++ reaches this one
+#
+#  0x82482C14 reads r30 and r31 before writing them and has no call site and no
+#  branch to it anywhere in the generated code. Either it is dead, or the game
+#  reaches it through a function pointer whose value lives in guest data and is
+#  invisible to static analysis. It calls no helper, so marking it is safe; if a
+#  runtime survey ever reports an unresolved call to an address in this file,
+#  this entry is one more reason to look here.
+# ----------------------------------------------------------------------------
+"0x82482C14" = { share_registers = true }  # r30 r31, first read `REX_STORE_U32(r31.u32 + r30.u32, ctx.r6.u32);`; no direct call site: only an indirect call can reach it
+
+# ----------------------------------------------------------------------------
+#  NOT MARKABLE YET - reads a register before writing it AND calls
+#  __savegprlr/__restgprlr
+#
+#  Eleven of them are called with bl and eleven have no call site (only an indirect
+#  call could reach them, and the usual one, `bctrl`, copies back too). Marking any
+#  of them would make its caller write the locals it has declared into ctx
+#  before the call and copy them back after it - but with non_volatile_as_local on
+#  the generator elides the __save/__rest calls, on purpose: the helper bodies are
+#  generated as ordinary functions, so under that flag they have their own local
+#  registers and a call to one would scribble zeros into the caller's frame
+#  instead of saving anything (sdk/src/codegen/builders/context.cpp:228-236). The
+#  copy-back would then pick up the function's own last values as if they were the
+#  restored ones. Marking these would trade a zero for a stale register.
+#
+#  They are the residue that keeps non_volatile_as_local off, and fixing them is a
+#  codegen change (the helpers have to keep working for a share_registers caller),
+#  not a longer address list. Their first reads are recorded so the list does not
+#  have to be derived again.
+# ----------------------------------------------------------------------------
+# "0x821A2EDC" = { share_registers = true }  # r31, first read `ctx.r11.u64 = REX_LOAD_U32(r31.u32 + 220);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x821A4B90" = { share_registers = true }  # r31, first read `REX_STORE_U32(r31.u32 + 124, ctx.r10.u32);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x821A4BE4" = { share_registers = true }  # r31, first read `r30.u64 = REX_LOAD_U32(r31.u32 + 120);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x821A4D8C" = { share_registers = true }  # r31, first read `REX_STORE_U32(r31.u32 + 92, ctx.r10.u32);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x821A4DD8" = { share_registers = true }  # r31, first read `r30.u64 = REX_LOAD_U32(r31.u32 + 88);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x821B9390" = { share_registers = true }  # r16, first read `ctx.r4.u64 = uint32_t((r16.s32 && !(ctx.r10.s32 == INT32_MIN && r16.s32 == -1)) ? ctx.r10.`; called with bl from sub_821A4680; calls __restgprlr,__savegprlr
+# "0x821BFFA0" = { share_registers = true }  # r21, first read `ctx.r11.u64 = __builtin_rotateleft64(r21.u32 | (r21.u64 << 32), 0) & 0xFFFFF000;`; called with bl from sub_821C2DE8,sub_821D8538; calls __restgprlr,__savegprlr
+# "0x821C58F8" = { share_registers = true }  # r21 r23 r24 r25, first read `ctx.r11.u64 = (__builtin_rotateleft64(r21.u32 | (r21.u64 << 32), 4) & 0x38) | (ctx.r11.u64`; called with bl from sub_821A4680; calls __restgprlr,__savegprlr
+# "0x821F9388" = { share_registers = true }  # r30, first read `ctx.r3.u64 = ctx.r6.u64 + r30.u64;`; called with bl from sub_82204930; calls __restgprlr,__savegprlr
+# "0x82204520" = { share_registers = true }  # r21, first read `ctx.r5.u64 = REX_LOAD_U32(r21.u32 + 8);`; called with bl from sub_82206450,sub_8220DF40; calls __restgprlr,__savegprlr
+# "0x82204B68" = { share_registers = true }  # r30, first read `ctx.r11.u64 = REX_LOAD_U32(r30.u32 + 8);`; called with bl from sub_82204C48,sub_82206450; calls __restgprlr,__savegprlr
+# "0x82205B28" = { share_registers = true }  # r28, first read `r29.u64 = REX_LOAD_U32(r28.u32 + 4);`; called with bl from sub_8220DD28; calls __restgprlr,__savegprlr
+# "0x8220DF40" = { share_registers = true }  # r16 r18 r22 r23, first read `r18.u64 = r16.u64;`; called with bl from sub_821A4858,sub_8220F7C0; calls __restgprlr,__savegprlr
+# "0x8220F7C0" = { share_registers = true }  # f31 r22 r23 r24 r25 r26, first read `ctx.r11.u64 = r27.u64 & r26.u64;`; called with bl from sub_821A4960; calls __restgprlr,__savegprlr
+# "0x822347E0" = { share_registers = true }  # r30, first read `ctx.r11.u64 = (__builtin_rotateleft64(r30.u32 | (r30.u64 << 32), 22) & 0x80000000) | (ctx.`; called with bl from sub_821B9390; calls __restgprlr,__savegprlr
+# "0x82267860" = { share_registers = true }  # r20 r21 r22 r23 r24 r25, first read `ctx.r5.u64 = r20.u64;`; called with bl from sub_822787D0; calls __restgprlr,__savegprlr
+# "0x8228EA08" = { share_registers = true }  # r31, first read `REX_STORE_U32(r31.u32 + 88, ctx.r3.u32);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x82291B30" = { share_registers = true }  # r31, first read `r24.u64 = REX_LOAD_U32(r31.u32 + 104);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x82292090" = { share_registers = true }  # r31, first read `REX_STORE_U32(r31.u32 + 84, ctx.r11.u32);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x822927B0" = { share_registers = true }  # r31, first read `r30.u64 = REX_LOAD_U32(r31.u32 + 124);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x82292928" = { share_registers = true }  # r31, first read `REX_STORE_U32(r31.u32 + 356, ctx.r11.u32);`; no direct call site: only an indirect call can reach it; calls __restgprlr
+# "0x822E6F68" = { share_registers = true }  # r31, first read `REX_STORE_U8(r31.u32 + 7, ctx.r6.u8);`; no direct call site: only an indirect call can reach it; calls __restgprlr

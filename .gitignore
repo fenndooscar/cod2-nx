@@ -35,6 +35,8 @@ pgo/*/volcados.txt
 # --- Local tooling ------------------------------------------------------------
 # The agent runtime's own configuration; it is not part of the port.
 WATCHDOG.yml
+# Temporary LF copy made by tools/ab_codegen.ps1; removed in its finally block.
+tools/codegen-ab-lf.sh
 
 # --- Build output -------------------------------------------------------------
 out/

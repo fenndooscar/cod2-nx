@@ -71,3 +71,47 @@ typedef u64 __attribute__((may_alias)) cod2_guest_u64;
 #define REX_GUEST_BARRIER() ((void)0)
 
 #endif
+
+// Diagnostic (CMake COD2_WATCH_STORES, OFF by default; never in a release): every guest store also checks whether
+// it lands in a watched range of physical memory and, for the first store into each of the range's 1024 slices,
+// logs the guest address, the size, ctx.lr and the host return address of the generated function. This is how the
+// writer behind cache_geometria's "cambio sin marca de escritura" warning is found: the stamps do not see plain
+// guest stores, and these are exactly those stores. The range comes from the cvars
+// cod2_nativo_vigilar_base / cod2_nativo_vigilar_kb; see src/cod2_vigilancia_escrituras.h for how to use it, what
+// it does not cover (16-byte VMX stvx, which shares REX_RAW_ADDR with the vector loads) and how to turn it off.
+// The stores stay volatile, so the diagnostic build does not merge them.
+#if defined(COD2_WATCH_STORES)
+#include "cod2_vigilancia_escrituras.h"
+
+#undef REX_STORE_U8
+#undef REX_STORE_U16
+#undef REX_STORE_U32
+#undef REX_STORE_U64
+#define REX_STORE_U8(x, y)                                                                        \
+  ({                                                                                              \
+    u32 cod2_dir_vigilada = (u32)(x);                                                             \
+    ::cod2::vigilancia::VigilarAlmacen(cod2_dir_vigilada, 1, (u32)ctx.lr);                        \
+    *(volatile u8*)(base + cod2_dir_vigilada + REX_PHYS_HOST_OFFSET(cod2_dir_vigilada)) = (y);    \
+  })
+#define REX_STORE_U16(x, y)                                                                             \
+  ({                                                                                                    \
+    u32 cod2_dir_vigilada = (u32)(x);                                                                   \
+    ::cod2::vigilancia::VigilarAlmacen(cod2_dir_vigilada, 2, (u32)ctx.lr);                              \
+    *(volatile u16*)(base + cod2_dir_vigilada + REX_PHYS_HOST_OFFSET(cod2_dir_vigilada)) =              \
+        __builtin_bswap16(y);                                                                           \
+  })
+#define REX_STORE_U32(x, y)                                                                             \
+  ({                                                                                                    \
+    u32 cod2_dir_vigilada = (u32)(x);                                                                   \
+    ::cod2::vigilancia::VigilarAlmacen(cod2_dir_vigilada, 4, (u32)ctx.lr);                              \
+    *(volatile u32*)(base + cod2_dir_vigilada + REX_PHYS_HOST_OFFSET(cod2_dir_vigilada)) =              \
+        __builtin_bswap32(y);                                                                           \
+  })
+#define REX_STORE_U64(x, y)                                                                             \
+  ({                                                                                                    \
+    u32 cod2_dir_vigilada = (u32)(x);                                                                   \
+    ::cod2::vigilancia::VigilarAlmacen(cod2_dir_vigilada, 8, (u32)ctx.lr);                              \
+    *(volatile u64*)(base + cod2_dir_vigilada + REX_PHYS_HOST_OFFSET(cod2_dir_vigilada)) =              \
+        __builtin_bswap64(y);                                                                           \
+  })
+#endif

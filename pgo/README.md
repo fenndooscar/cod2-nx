@@ -30,6 +30,9 @@ build. An instrumented NRO is a training executable, not a trained release and n
 - **They are ignored.** `git check-ignore` confirms that `pgo/*/*.gcda` matches `pgo/cod2/`, and `git status` does
   not show the files. Do not remove that rule and do not commit them.
 
+`tools/pgo_generar.ps1` wraps step 1 and prints the collection steps. The console protocol that compares the trained
+build against the release is [docs/ab-testing.md](../docs/ab-testing.md).
+
 Two verification commands, from the repository root (use the build folder and map of your own build; the paths below
 are the ones this tree used):
 

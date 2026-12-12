@@ -85,7 +85,11 @@ of them, `__restgprlr_29` and `__savegprlr_29`.
    In the fork 198 pieces were marked; the list is not CoD2's yet (the flags are off, see
    [overrides.toml](../app/overrides.toml)). `tools/lee_antes.py` finds registers that are read before they are
    written in the generated code. Run it when changing register localization or the marks under
-   `[functions]`; it is a manual check and `codegen.sh` does not run it.
+   `[functions]`; it is a manual check and `codegen.sh` does not run it. `tools/setjmp_locales.py` does the same for
+   the game's `setjmp`/`longjmp` pair: it reports the register locals a longjmp can clobber at each of the 19
+   `ppc_setjmp` sites, and `--fix` saves and restores them around the site. Its `--verify` mode is the check to run
+   after every codegen once a flag is on. Both are manual: `codegen.sh` runs neither. The measured state of the whole
+   gate is in [localizacion-registros.md](localizacion-registros.md).
 
 Tried and rejected: `non_argument_as_local` (it breaks the way `__savevmx` uses register r12) and `skip_lr` (the game
 reads `ctx.lr` in 21 places).

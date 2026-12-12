@@ -352,7 +352,8 @@ There are two ways:
 
 ## After changing the driver
 
-1. Rebuild and install it with `build_mesa_msys2.sh`, from an MSYS2 MINGW64 window.
+1. Rebuild and install it with `build_mesa_msys2.sh`, from an MSYS2 **CLANG64** window: it runs `ninja` and `meson` by
+   name, and on this machine only the CLANG64 environment has them (MINGW64 has neither).
 2. Copy `libvulkan.a` (the shader compiler, NAK, is inside it), `libnvk.a` and `libnak_rs.a` to the SDK folder the app
    uses.
 3. Delete `app/out/sw8/cod2` and `app/out/sw8/cod2.nro` before building the app. Otherwise the build does not notice

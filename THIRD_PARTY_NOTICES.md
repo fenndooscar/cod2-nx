@@ -27,10 +27,19 @@ same SDK and build shape. It is GPL-3.0, the same license as this repository. Th
 | [`tools/barreras_invitado.py`](tools/barreras_invitado.py) | `tools/guest_barriers.py` | The repository's tool naming, a `--check` mode used by `tools/build.ps1`, and CoD2's file names (`cod2_recomp.*.cpp`) |
 | [`app/src/cod2_paginas_escritura.h`](app/src/cod2_paginas_escritura.h), [`app/src/cod2_paginas_escritura.cpp`](app/src/cod2_paginas_escritura.cpp) | `mw2mp/src/mw2mp_page_writes.h`, `mw2mp/src/mw2mp_page_writes.cpp` | CoD2's namespace, guest-to-physical helper and comments; the 512 MB / 4 KB page and 64 KB region layout is the same design |
 | `CacheGeometria` in [`app/src/cod2_nativo_dibujos.cpp`](app/src/cod2_nativo_dibujos.cpp) | `mw2mp/src/native/render/mw2mp_native_draws.cpp` (the vertex and index caches by writes) | A smaller version for this renderer: two pools, direct-mapped tables, a sampled guard, and the deferred sky's pin; no GPU skinning or in-place path |
+| [`tools/setjmp_locales.py`](tools/setjmp_locales.py) | `tools/setjmp_locals.py` | CoD2's setjmp saves r14-r31, f14-f31 and cr0-cr7 (no VMX, ctr or xer); the `ctx.`-aware model, `--verify`/`--fix` and the self-test, with no MW2 addresses |
 
 The `skip_msr = true` value in [`app/overrides.toml`](app/overrides.toml) follows the same setting in
 `mw2mp/overrides.toml`, including the criterion for accepting a site (only `lwarx`/`ldarx` + `stwcx.`/`stdcx.` and
 arithmetic inside, no calls or other stores). The flag itself is part of the ReXGlue SDK, not mw2nx code.
+
+## NPDM values from nx-hbloader
+
+[`tools/switch/forwarder/cod2_forwarder.npdm.json`](tools/switch/forwarder/cod2_forwarder.npdm.json) copies the
+kernel-capability values of nx-hbloader's `hbl.json` (Switchbrew, ISC licence,
+<https://github.com/switchbrew/nx-hbloader>): CPU ids 0-3, priorities 28..59, 39-bit address space and
+`application_type` 1. No nx-hbloader source or binary is included; the forwarder documentation says where the loader
+itself comes from.
 
 ## Libraries
 
