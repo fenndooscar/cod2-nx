@@ -163,6 +163,24 @@ Getting exactly the same results needs care:
 - Only the registers that something reads later need to match. An analysis of the translated code finds which ones.
 - Inputs with NaNs (invalid numbers) are left to the original function.
 
+### Persistent geometry copies
+
+Most of the geometry does not change between frames, but every draw used to copy its vertex range and its indices
+into the upload buffer again. Two persistent buffers of `cod2_nativo_cache_vertices_mb` each (32 MB by default) now
+hold a range once, and later draws bind it from there: no read of the guest bytes, no copy.
+
+A copy stays valid while no 4 KB page of its guest source has been written since. The pages are stamped by the native
+CRT hooks (`src/cod2_crt_nativo.cpp`), which is how the game's loader fills geometry; a writer with plain guest stores
+that the port does not hook is caught by a hash of the bytes (every hit at first, then one in 128), and its 64 KB
+regions are then marked as always written, so that range is copied every draw and cannot serve stale data. The
+`[nativo] cache de geometria (10 s)` log line reports lookups, hits, MB and guard failures.
+
+A pool is only reset after its last read was eight submissions ago, and the deferred sky pins the pools its bindings
+live in until it is emitted. The cache is exact as far as the writer hooks and the guard see memory; if geometry ever
+looks stuck or stretched, `cod2_nativo_cache_vertices = false` and `cod2_nativo_cache_indices = false` restore
+copying every draw. mw2nx measured +5.4 % for the vertex cache and +1.1 % for the index cache on the console; CoD2's
+own A/B has not been run.
+
 ### Guards that check themselves
 
 Some changes depend on recognizing a draw, a shader or a render pass by its signature. They switch on in three stages,
@@ -196,8 +214,8 @@ at 307.2 MHz in handheld mode for most of the project) and the ring thread (CPU 
 
 - no busy waits in the game's Direct3D;
 - the ring thread at a priority that does not starve the presentation;
-- vertex uploads without duplicates, a helper that copies when the copy thread falls behind, and texture fingerprints
-  made on another thread;
+- vertex uploads without duplicates, persistent copies of geometry whose guest pages did not change, a helper that
+  copies when the copy thread falls behind, and texture fingerprints made on another thread;
 - caches for shader loads, texture descriptions and pipelines;
 - native versions of the busiest game functions;
 - log lines written by another thread (the periodic report used to be formatted by the ring thread);

@@ -13,11 +13,17 @@
    [`sdk/`](../sdk), which has this port's changes) reads the game's `default.xex` and writes C++: one C++ function for
    each function of the game. This code is made from the game, so it is never shared: everyone makes it from their own
    copy.
-2. **Fix up the generated code.** Two tools run after every code generation:
-   - `tools/lee_antes.py` ("read before") looks for registers that are read before they are written in functions that
-     were split in pieces (see [Registers as C++ locals](#registers-as-c-locals)).
+2. **Fix up the generated code.** Two tools run automatically after every code generation (`tools/codegen.sh`, in
+   this order):
    - `tools/llamadas_directas.py` ("direct calls") makes calls between game functions direct, so the compiler can
      optimize them (see [Direct calls](#direct-calls)).
+   - `tools/barreras_invitado.py` ("guest barriers") puts `REX_GUEST_BARRIER()` after every label and ordering
+     instruction (see [Guest memory](#guest-memory-volatile-or-plain)).
+
+   `tools/lee_antes.py` ("read before") is a manual check, not part of `codegen.sh`: it looks for registers that are
+   read before they are written in functions that were split in pieces (see
+   [Registers as C++ locals](#registers-as-c-locals)). Run it when changing register localization, not on every
+   generation.
 3. **Compile for the Switch** with devkitA64 (GCC 16), through CMake and Ninja, with [LTO](glossary.md#lto),
    [PGO](glossary.md#pgo) and [function ordering](glossary.md#function-ordering). The result is packed as an NRO.
 4. **Check the result** before you share a build:
@@ -76,9 +82,10 @@ of them, `__restgprlr_29` and `__savegprlr_29`.
      through `ctx`, and takes them back afterwards;
    - functions marked `share_registers` keep `cr`, `ctr` and `xer` in `ctx`.
 
-   198 pieces are marked. `tools/lee_antes.py` finds registers that are read before they are written in the generated
-   code; after marking, only two known false alarms (loops) are left. Run it after every code generation, because the
-   list where the marks are kept can be regenerated.
+   In the fork 198 pieces were marked; the list is not CoD2's yet (the flags are off, see
+   [overrides.toml](../app/overrides.toml)). `tools/lee_antes.py` finds registers that are read before they are
+   written in the generated code. Run it when changing register localization or the marks under
+   `[functions]`; it is a manual check and `codegen.sh` does not run it.
 
 Tried and rejected: `non_argument_as_local` (it breaks the way `__savevmx` uses register r12) and `skip_lr` (the game
 reads `ctx.lr` in 21 places).
@@ -110,6 +117,37 @@ has no hook: 49,420 of the 51,676 calls in this game, leaving 217 hooked address
 - The table used for indirect calls is not touched, so indirect calls still reach the hooks.
 - `--deshacer` ("undo") reverts the rewrite.
 - A new code generation silently loses the direct calls. Run the tool again after every code generation.
+
+## Guest memory: volatile or plain
+
+**What it is:** the generator writes every guest load and store as a `volatile` access, which keeps it in program
+order and stops the compiler from dropping it. The game reloads the same float constants and fields constantly, and
+with `volatile` every reload stays a load, a byte swap and sometimes a conversion. With `COD2_GUEST_MEMORY_PLAIN` the
+generated code uses ordinary accesses of `may_alias` types instead, so the compiler may merge and reorder them inside
+one straight-line block (`app/src/cod2_memoria_invitado.h`).
+
+**What keeps it correct:** `REX_GUEST_BARRIER()` says the compiler may read or write all of guest memory. It is placed
+after every label (every branch target, so a loop that spins on a flag reads it again on every pass) and after every
+`sync`/`lwsync`/`eieio`/`isync`. MMIO, the `lwarx` reservation and the `stwcx.` compare-and-swap are not changed.
+
+**Where the numbers come from:** MW2 measured a typical generated file 8 % smaller, 156 of its 207 functions shorter;
+bo2 measured +5.8 % on the console. CoD2's own A/B has not been run. `tools/build.ps1` enables the option by default
+and runs `tools/barreras_invitado.py --check` before compiling; `COD2_GUEST_MEMORY_PLAIN=0` in the environment builds
+the volatile form for the comparison.
+
+## Atomics: the mfmsr/mtmsrd pairs
+
+The game wraps every `lwarx`/`stwcx.` loop in `mfmsr rX; mtmsrd r13,1 ... mtmsrd rX,1`. The generator turns that pair
+into `REX_ENTER_GLOBAL_LOCK`/`REX_LEAVE_GLOBAL_LOCK`, one recursive mutex for every thread, plus a `seq_cst` fence on
+each side. On the 360, interrupts disabled never excluded the other cores, and the CAS itself is what makes the loop
+atomic; `skip_msr = true` in `app/overrides.toml` drops the pair.
+
+In CoD2's generated code there are 184 `mfmsr` regions in 97 functions and 389 `mtmsrd`: 184 enters (`r13`) and 205
+leaves, of which 21 are alternate exits of the same section (their path holds only the CAS store and two branches).
+Every leave matches the region's saved register, has its `r13` enter before it and at least one `lwarx`/`ldarx` +
+`stwcx.`/`stdcx.` inside; inside the straight-line region there is only the CAS and address or compare arithmetic - no
+calls and no other stores - and the register that saves the MSR value is not used inside the region. Turn the flag off
+and regenerate for the A/B.
 
 ## LTO
 

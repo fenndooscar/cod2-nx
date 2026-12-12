@@ -16,6 +16,22 @@ The Horizon (Switch) layer added to `sdk/` is under the SDK's BSD-3-Clause licen
 and `mesa/` under the licenses of those projects (MIT), so they can be reused by other ports. The rest of this
 repository is GPL-3.0 (`LICENSE`).
 
+## Code adapted from mw2nx
+
+[mw2nx](https://github.com/kyokoxdev/mw2nx) by kyokoxdev is a sibling port of Call of Duty: Modern Warfare 2 with the
+same SDK and build shape. It is GPL-3.0, the same license as this repository. These files are adapted from it:
+
+| File here | Adapted from | What changed |
+|---|---|---|
+| [`app/src/cod2_memoria_invitado.h`](app/src/cod2_memoria_invitado.h) | `mw2mp/src/mw2mp_guest_memory.h` | The `COD2_GUEST_MEMORY_PLAIN` name and CMake wiring, CoD2's own measurements and comments, and the smaller header this repo needs (no Campaign/Multiplayer split) |
+| [`tools/barreras_invitado.py`](tools/barreras_invitado.py) | `tools/guest_barriers.py` | The repository's tool naming, a `--check` mode used by `tools/build.ps1`, and CoD2's file names (`cod2_recomp.*.cpp`) |
+| [`app/src/cod2_paginas_escritura.h`](app/src/cod2_paginas_escritura.h), [`app/src/cod2_paginas_escritura.cpp`](app/src/cod2_paginas_escritura.cpp) | `mw2mp/src/mw2mp_page_writes.h`, `mw2mp/src/mw2mp_page_writes.cpp` | CoD2's namespace, guest-to-physical helper and comments; the 512 MB / 4 KB page and 64 KB region layout is the same design |
+| `CacheGeometria` in [`app/src/cod2_nativo_dibujos.cpp`](app/src/cod2_nativo_dibujos.cpp) | `mw2mp/src/native/render/mw2mp_native_draws.cpp` (the vertex and index caches by writes) | A smaller version for this renderer: two pools, direct-mapped tables, a sampled guard, and the deferred sky's pin; no GPU skinning or in-place path |
+
+The `skip_msr = true` value in [`app/overrides.toml`](app/overrides.toml) follows the same setting in
+`mw2mp/overrides.toml`, including the criterion for accepting a site (only `lwarx`/`ldarx` + `stwcx.`/`stdcx.` and
+arithmetic inside, no calls or other stores). The flag itself is part of the ReXGlue SDK, not mw2nx code.
+
 ## Libraries
 
 Libraries used by the SDK, the NRO and the code generator, fetched from the submodules of ReXGlue SDK v0.10.0

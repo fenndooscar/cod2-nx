@@ -13,18 +13,19 @@ In the order of [docs/building.md](../docs/building.md):
 |---|---|
 | `fetch_thirdparty.py` | Fetches the third-party sources of the SDK into `sdk/thirdparty`. The repository only keeps the files this port changed. |
 | `fase1_extraer.py` ("phase 1: extract") | Extracts the Xbox 360 ISO into `assets/game_root` and prints the [XEX](../docs/glossary.md#xex) information. |
-| `codegen.sh` | Runs the code generator (`rexglue codegen`, which translates the game to C++) on an edition tree (`app/`, or the `app_<edition>` copy of another [edition](../docs/glossary.md#edition)), then `llamadas_directas.py` and `copia_literal.py`. |
-| `build.ps1` | Configures and builds the [NRO](../docs/glossary.md#nro) of the default tree (`app/`). The NRO is a POST_BUILD step of the `cod2` target, so the script removes the ELF when the NRO is missing (which forces the relink) and fails if the build still leaves none. |
+| `codegen.sh` | Runs the code generator (`rexglue codegen`, which translates the game to C++) on an edition tree (`app/`, or the `app_<edition>` copy of another [edition](../docs/glossary.md#edition)), then `llamadas_directas.py` and `barreras_invitado.py`. It runs `copia_literal.py` only when a source asks for the copies. |
+| [build.ps1](build.ps1) | Configures the requested PGO mode on every run, including an existing cache, then builds the [NRO](../docs/glossary.md#nro). Enables plain guest memory (`COD2_GUEST_MEMORY_PLAIN=0` in the environment for the volatile A/B) and checks the barriers before compiling. Checks CMake's actual exit code and packaging output. `-CMake` selects native Windows CMake; `-BuildDirectory` isolates another build or a regression check. |
 | `preparar_sd.ps1` ("prepare SD") | Builds the SD-card tree under `<Destino>\switch\cod2-nx`: the NRO renamed `cod2-nx.nro`, `app/cod2.toml`, and `assets/game_root` copied with `robocopy`. It refuses to write inside the repository, checks the free space first, and `-Comprobar` only reports what is missing or the wrong size. |
 
 ## After every code generation
 
-The build depends on these two tools. `codegen.sh` runs them for you, right after the code generator. If you run the
+The build depends on these tools. `codegen.sh` runs them for you, right after the code generator. If you run the
 code generator another way, run them afterwards, in this order.
 
 | File | What it does |
 |---|---|
 | `llamadas_directas.py` ("direct calls") | Turns calls between recompiled functions into direct calls, except for calls to functions with a [hook](../docs/glossary.md#hook). [LTO](../docs/glossary.md#lto) needs this to optimise across them (see [docs/toolchain.md](../docs/toolchain.md#direct-calls)). |
+| [barreras_invitado.py](barreras_invitado.py) ("guest barriers") | Puts `REX_GUEST_BARRIER()` after every label and every ordering instruction, which is what keeps the non-volatile guest accesses ordered ([toolchain.md](../docs/toolchain.md#guest-memory-volatile-or-plain)). `build.ps1` runs it with `--check` before compiling; `--undo` removes the lines. |
 | `copia_literal.py` ("literal copy") | Writes the literal copies of five game functions. The [guards](../docs/glossary.md#guard) of their [native versions](../docs/glossary.md#native-replacement) compare against these copies. |
 
 ## Checks and analysis

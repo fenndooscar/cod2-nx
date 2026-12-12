@@ -34,6 +34,7 @@
 
 #include "cod2_nativo_vertices_dedupe.h"
 #include "cod2_nativo_texturas_pool.h"
+#include "cod2_paginas_escritura.h"
 
 #include "cod2_ajustes_graficos.h"
 #if __has_include("cod2_nativo_resplandor_energia_spirv.h") && __has_include("cod2_nativo_resplandor_suave_spirv.h")
@@ -1237,6 +1238,36 @@ REXCVAR_DEFINE_BOOL(cod2_nativo_dedupe_paranoico, false, "COD2",
                     "nucleo. Solo pruebas");
 
 /*
+ * Persistent copies of vertex ranges and 16-bit index ranges (CacheGeometria, above). A range drawn again with no
+ * write stamped on its guest pages since is copied once into one of two persistent buffers and bound from there:
+ * no read and no copy on a hit. The ranges a writer changes without a stamp (plain guest stores we do not hook)
+ * are caught by a sampled hash and then copied every draw, so they cannot serve stale data.
+ *
+ * Measured in mw2nx with the same mechanism: vertex cache +5.4 % and index cache +1.1 % on the console. CoD2's
+ * A/B has not been run. The report line "[nativo] cache de geometria (10 s)" gives consultas, aciertos, MB and
+ * guardias per interval: with guardias rising, find the writer (the console build's store watch) instead of
+ * leaving the range uncached.
+ *
+ * OFF WITHOUT A REBUILD: false in either cvar restores copying every draw; the write stamps stay on and cost one
+ * atomic load per CRT copy.
+ */
+REXCVAR_DEFINE_BOOL(cod2_nativo_cache_vertices, true, "COD2",
+                    "Renderizador nativo: los rangos de vertices que no cambiaron desde otro fotograma se copian "
+                    "una vez a un buffer persistente y se enlazan desde ahi, sin leer los bytes del invitado otra "
+                    "vez. false = se copian cada dibujo, como antes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(cod2_nativo_cache_vertices_mb, 32, "COD2",
+                     "Renderizador nativo: MB de cada uno de los dos buffers persistentes de geometria. Las dos "
+                     "piscinas suman el doble; si se llenan, los rangos que no caben se copian cada dibujo")
+    .range(8, 128)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(cod2_nativo_cache_indices, true, "COD2",
+                    "Renderizador nativo: un rango de indices de 16 bits dibujado otra vez sin escrituras en sus "
+                    "paginas se convierte una vez y se enlaza desde la cache, sin recorrerlo ni subirlo. false = "
+                    "se convierte y sube cada dibujo")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+/*
  * No vkCmdBindVertexBuffers in single-binding draws.
  *
  * Each draw copies its vertices to a new spot in the upload buffer, so its binding changed almost every
@@ -1879,6 +1910,513 @@ struct SinInicializar : std::allocator<T> {
 };
 
 using FnDireccionBufer = VkDeviceAddress(VKAPI_PTR*)(VkDevice, const VkBufferDeviceAddressInfo*);
+
+/*
+ * Persistent GPU copies of vertex ranges and 16-bit index ranges, kept while no page of their guest source has a
+ * write stamp newer than the copy (cod2_paginas_escritura.h).
+ *
+ * The in-frame dedupe (cod2_nativo_vertices_dedupe.h) stops the same range being copied twice in one frame. This
+ * covers the other half: a range that did not change since an earlier frame is copied once into one of two
+ * persistent buffers and bound from there, with no read of the guest bytes on a hit. A range is filled after it
+ * has been drawn twice with no write stamped on its pages in between; until then it is copied into the upload
+ * buffer as before. The stamp is an epoch advanced once per submission: a write in the same epoch as the copy,
+ * before or after it, makes the copy stale (a copy too many, never a stale one).
+ *
+ * A writer that does not stamp (plain guest stores we do not hook) is caught by the sampled guard: on some hits
+ * the guest bytes are hashed again and compared with what was copied; a difference marks the range's 64 KB
+ * regions as always written, so that range never comes from the cache again. The pool data is only ever bound
+ * while `generacion` matches the pool: switching pools invalidates every copy in the one being reused, and a pool
+ * is only reused after its last read was kReposo submissions ago, so no draw still in flight can read it.
+ *
+ * OFF WITHOUT A REBUILD: cod2_nativo_cache_vertices = false and cod2_nativo_cache_indices = false.
+ */
+class CacheGeometria {
+ public:
+  static constexpr uint32_t kPiscinas = 2;
+  static constexpr uint32_t kEntradas = 16384;  // power of two
+  static constexpr uint64_t kReposo = 8;        // submissions a pool rests before it can be filled again
+  static constexpr uint32_t kGuardiaPrimeras = 5000;
+  static constexpr uint32_t kGuardiaCada = 128;  // after the first ones, 1 in this many hits is checked
+
+  struct Piscina {
+    VkBuffer bufer = VK_NULL_HANDLE;
+    VkDeviceMemory memoria = VK_NULL_HANDLE;
+    uint8_t* datos = nullptr;
+    VkDeviceSize tamano = 0;
+    VkDeviceSize usado = 0;
+    uint64_t ultimo_uso = 0;
+    uint32_t generacion = 1;
+    uint32_t tipo = UINT32_MAX;
+    bool sucia = false;
+    bool coherente = false;
+  };
+
+  void Iniciar(Piscina* piscinas, uint32_t n, uint64_t fotograma) {
+    piscinas_ = piscinas;
+    n_piscinas_ = n;
+    fotograma_ = fotograma;
+    actual_ = 0;
+    fijadas_ = 0;
+    // A new set of pools: no entry from a previous one (or from the self-check) can be valid against it. memset:
+    // assigning an empty CacheGeometria would put its two 16K-entry tables on the stack.
+    std::memset(tabla_v_.data(), 0, sizeof(tabla_v_));
+    std::memset(tabla_i_.data(), 0, sizeof(tabla_i_));
+    for (uint32_t i = 0; i < n; ++i) {
+      piscinas_[i].generacion = 1;
+      piscinas_[i].usado = 0;
+      piscinas_[i].ultimo_uso = 0;
+      piscinas_[i].sucia = false;
+    }
+  }
+
+  void NuevoFotograma(uint64_t fotograma) { fotograma_ = fotograma; }
+  bool Activo() const { return piscinas_ != nullptr && n_piscinas_ != 0; }
+
+  // The deferred sky keeps bindings into a pool until it is emitted; those pools must not be reset before.
+  void FijarPiscina(uint32_t pool) { fijadas_ |= 1u << pool; }
+  void SoltarPiscina() { fijadas_ = 0; }
+  // The self-check deliberately trips the guards on synthetic addresses; its warnings would look real.
+  void SilenciarAvisos(bool silencio) { silencio_ = silencio; }
+
+  // --- Vertices ---------------------------------------------------------------------------------------------
+  // Returns true and a persistent buffer/offset when the range is in the cache and still current.
+  bool Vertices(uint32_t fisica, uint32_t bytes, xenos::Endian orden, const uint8_t* datos, VkBuffer& bufer,
+                VkDeviceSize& offset) {
+    if (!Activo() || bytes == 0 || (bytes & 3) || uint64_t(fisica) + bytes > (1u << 29)) {
+      return false;
+    }
+    ++consultas_v_;
+    const uint64_t clave = (uint64_t(fisica) << 32) | bytes;
+    EntradaV& e = tabla_v_[Indice(clave ^ (uint64_t(uint8_t(orden)) * 0x9E3779B1u))];
+    const bool misma = e.valida != 0 && e.clave == clave && e.orden == uint8_t(orden);
+    if (!misma) {
+      e = EntradaV{};
+      e.valida = 1;
+      e.clave = clave;
+      e.orden = uint8_t(orden);
+      e.epoca_vista = paginas::Epoca();  // copied as usual this time; the next look can fill it
+      return false;
+    }
+    // A copy lost to a pool switch, with no write on its pages since: fill it again at once (no new hash).
+    if (e.epoca_copia != 0 && !Vigente(e)) {
+      if (paginas::SinCambios(fisica, bytes, e.epoca_copia) &&
+          RellenarV(e, bytes, orden, datos, true)) {
+        return LigarV(e, bufer, offset);
+      }
+      e.epoca_copia = 0;
+    }
+    if (e.epoca_copia != 0 && paginas::SinCambios(fisica, bytes, e.epoca_copia)) {
+      if (GuardiaV(e, fisica, bytes, datos)) {
+        return LigarV(e, bufer, offset);
+      }
+      return false;
+    }
+    if (e.epoca_vista != 0 && paginas::SinCambios(fisica, bytes, e.epoca_vista) &&
+        RellenarV(e, bytes, orden, datos, false)) {
+      return LigarV(e, bufer, offset);
+    }
+    e.epoca_vista = paginas::Epoca();
+    e.epoca_copia = 0;
+    return false;
+  }
+
+  // --- 16-bit indices ---------------------------------------------------------------------------------------
+  struct ClaveIndices {
+    uint32_t fisica = 0;
+    uint32_t bytes = 0;  // source bytes
+    uint32_t cuenta = 0;
+    uint32_t desplazamiento = 0;
+    uint8_t orden = 0;
+    uint8_t reinicio = 0;
+    uint8_t cuadrilateros = 0;
+    uint8_t indices32 = 0;
+  };
+
+  // A hit: the converted indices and their minimum and maximum come from the cache. `fuente` is only read by the
+  // guard. On a miss the caller converts and uploads as usual, then offers the result to AnotarIndices.
+  bool Indices(const ClaveIndices& clave, const uint8_t* fuente, VkBuffer& bufer, VkDeviceSize& offset,
+               uint32_t& vmin_fuera, uint32_t& vmax_fuera) {
+    if (!Activo() || clave.bytes == 0 || uint64_t(clave.fisica) + clave.bytes > (1u << 29)) {
+      return false;
+    }
+    ++consultas_i_;
+    EntradaI& e = tabla_i_[IndiceI(clave)];
+    if (!e.valida || !Misma(e.clave, clave)) {
+      e = EntradaI{};
+      e.valida = 1;
+      e.clave = clave;
+      e.epoca_vista = paginas::Epoca();
+      return false;
+    }
+    // A copy lost to a pool switch cannot be refilled here (the caller only has the source bytes, not the
+    // converted ones); AnotarIndices after the conversion does it.
+    if (e.epoca_copia != 0 && VigenteI(e) && paginas::SinCambios(clave.fisica, clave.bytes, e.epoca_copia) &&
+        GuardiaI(e, clave, fuente)) {
+      return LigarI(e, bufer, offset, vmin_fuera, vmax_fuera);
+    }
+    return false;
+  }
+
+  // After a miss and its conversion: fill the range if it was already drawn with no write in between, or record
+  // that it is being drawn now. Returns true with the pool binding when the converted data went into the cache.
+  bool AnotarIndices(const ClaveIndices& clave, const void* convertidos, uint32_t bytes_convertidos,
+                     const uint8_t* fuente, uint32_t vmin, uint32_t vmax, VkBuffer& bufer,
+                     VkDeviceSize& offset) {
+    if (!Activo() || bytes_convertidos == 0) {
+      return false;
+    }
+    EntradaI& e = tabla_i_[IndiceI(clave)];
+    if (!e.valida || !Misma(e.clave, clave)) {
+      return false;  // the lookup did not run or the slot was taken in between
+    }
+    if (e.epoca_copia != 0 && !VigenteI(e) &&
+        paginas::SinCambios(clave.fisica, clave.bytes, e.epoca_copia) &&
+        RellenarI(e, clave, convertidos, bytes_convertidos, fuente, vmin, vmax, true)) {
+      return LigarI(e, bufer, offset, vmin, vmax);
+    }
+    if (e.epoca_vista != 0 && paginas::SinCambios(clave.fisica, clave.bytes, e.epoca_vista) &&
+        RellenarI(e, clave, convertidos, bytes_convertidos, fuente, vmin, vmax, false)) {
+      return LigarI(e, bufer, offset, vmin, vmax);
+    }
+    e.epoca_vista = paginas::Epoca();
+    e.epoca_copia = 0;
+    return false;
+  }
+
+  void Informe() {
+    if (!Activo()) {
+      return;
+    }
+    const uint64_t dv = consultas_v_ - prev_consultas_v_, di = consultas_i_ - prev_consultas_i_;
+    const uint64_t av = aciertos_v_ - prev_aciertos_v_, ai = aciertos_i_ - prev_aciertos_i_;
+    const uint64_t bv = bytes_acierto_v_ - prev_bytes_v_, bi = bytes_acierto_i_ - prev_bytes_i_;
+    const uint64_t rv = rellenos_v_ - prev_rellenos_v_, ri = rellenos_i_ - prev_rellenos_i_;
+    const uint64_t gv = guardias_v_ - prev_guardias_v_, gi = guardias_i_ - prev_guardias_i_;
+    if (!dv && !di && !rv && !ri && !gv && !gi) {
+      return;
+    }
+    prev_consultas_v_ = consultas_v_;
+    prev_consultas_i_ = consultas_i_;
+    prev_aciertos_v_ = aciertos_v_;
+    prev_aciertos_i_ = aciertos_i_;
+    prev_bytes_v_ = bytes_acierto_v_;
+    prev_bytes_i_ = bytes_acierto_i_;
+    prev_rellenos_v_ = rellenos_v_;
+    prev_rellenos_i_ = rellenos_i_;
+    prev_guardias_v_ = guardias_v_;
+    prev_guardias_i_ = guardias_i_;
+    REXLOG_INFO("[nativo] cache de geometria (10 s): vertices {} consultas, {} aciertos ({:.1f} MB), {} "
+                "rellenos; indices {} consultas, {} aciertos ({:.1f} MB), {} rellenos; guardias v{} i{}; "
+                "cambios de piscina {}",
+                dv, av, double(bv) / 1e6, rv, di, ai, double(bi) / 1e6, ri, gv, gi, cambios_piscina_);
+  }
+
+  Piscina* piscinas() { return piscinas_; }
+  uint32_t n_piscinas() const { return n_piscinas_; }
+
+ private:
+  struct EntradaV {
+    uint64_t clave = 0;  // (physical << 32) | bytes
+    uint64_t suma = 0;   // XXH3 of the copied bytes | 1, for the guard
+    uint32_t offset = 0;
+    uint32_t epoca_copia = 0;
+    uint32_t epoca_vista = 0;
+    uint32_t hits = 0;
+    uint32_t generacion = 0;
+    uint8_t orden = 0;
+    uint8_t pool = 0;
+    uint8_t valida = 0;
+  };
+
+  struct EntradaI {
+    ClaveIndices clave{};
+    uint64_t suma = 0;
+    uint32_t offset = 0;
+    uint32_t vmin = 0;
+    uint32_t vmax = 0;
+    uint32_t epoca_copia = 0;
+    uint32_t epoca_vista = 0;
+    uint32_t hits = 0;
+    uint32_t generacion = 0;
+    uint8_t pool = 0;
+    uint8_t valida = 0;
+  };
+
+  static uint64_t Mezcla(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+  }
+
+  static size_t Indice(uint64_t clave) { return size_t(Mezcla(clave)) & (kEntradas - 1); }
+
+  static bool Misma(const ClaveIndices& a, const ClaveIndices& b) {
+    return a.fisica == b.fisica && a.bytes == b.bytes && a.cuenta == b.cuenta &&
+           a.desplazamiento == b.desplazamiento && a.orden == b.orden && a.reinicio == b.reinicio &&
+           a.cuadrilateros == b.cuadrilateros && a.indices32 == b.indices32;
+  }
+
+  static size_t IndiceI(const ClaveIndices& k) {
+    uint64_t h = uint64_t(k.fisica) * 0x9E3779B97F4A7C15ull;
+    h ^= uint64_t(k.bytes) << 32;
+    h ^= uint64_t(k.cuenta) * 0xC2B2AE3D27D4EB4Full;
+    h ^= uint64_t(k.orden) << 8;
+    h ^= uint64_t(k.desplazamiento) << 20;
+    h ^= uint64_t(k.reinicio) << 40;
+    h ^= uint64_t(k.cuadrilateros) << 44;
+    h ^= uint64_t(k.indices32) << 48;
+    return size_t(Mezcla(h)) & (kEntradas - 1);
+  }
+
+  bool Vigente(const EntradaV& e) const {
+    return e.pool < n_piscinas_ && e.generacion == piscinas_[e.pool].generacion;
+  }
+  bool VigenteI(const EntradaI& e) const {
+    return e.pool < n_piscinas_ && e.generacion == piscinas_[e.pool].generacion;
+  }
+
+  bool LigarV(const EntradaV& e, VkBuffer& bufer, VkDeviceSize& offset) {
+    Piscina& p = piscinas_[e.pool];
+    p.ultimo_uso = fotograma_;
+    bufer = p.bufer;
+    offset = e.offset;
+    ++aciertos_v_;
+    bytes_acierto_v_ += e.clave & 0xFFFFFFFFu;
+    return true;
+  }
+  bool LigarI(const EntradaI& e, VkBuffer& bufer, VkDeviceSize& offset, uint32_t& vmin, uint32_t& vmax) {
+    Piscina& p = piscinas_[e.pool];
+    p.ultimo_uso = fotograma_;
+    bufer = p.bufer;
+    offset = e.offset;
+    vmin = e.vmin;
+    vmax = e.vmax;
+    ++aciertos_i_;
+    bytes_acierto_i_ += e.clave.bytes;
+    return true;
+  }
+
+  bool GuardiaV(EntradaV& e, uint32_t fisica, uint32_t bytes, const uint8_t* datos) {
+    const uint32_t uso = e.hits++;
+    if (uso >= kGuardiaPrimeras && (uso & (kGuardiaCada - 1)) != 0) {
+      return true;
+    }
+    if ((XXH3_64bits(datos, bytes) | 1) != e.suma) {
+      paginas::MarcarVolatil(fisica, bytes);
+      e = EntradaV{};
+      ++guardias_v_;
+      if (!silencio_ && guardias_v_ <= 8) {
+        REXLOG_WARN("[nativo] cache de geometria: {:08X} ({} bytes) cambio sin marca de escritura; esa zona "
+                    "se copia siempre desde ahora ({} guardias)",
+                    fisica, bytes, guardias_v_);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  bool GuardiaI(EntradaI& e, const ClaveIndices& clave, const uint8_t* fuente) {
+    const uint32_t uso = e.hits++;
+    if (uso >= kGuardiaPrimeras && (uso & (kGuardiaCada - 1)) != 0) {
+      return true;
+    }
+    if ((XXH3_64bits(fuente, clave.bytes) | 1) != e.suma) {
+      paginas::MarcarVolatil(clave.fisica, clave.bytes);
+      e = EntradaI{};
+      ++guardias_i_;
+      if (!silencio_ && guardias_i_ <= 8) {
+        REXLOG_WARN("[nativo] cache de geometria: indices {:08X} ({} bytes) cambiaron sin marca de escritura; "
+                    "esa zona se convierte siempre desde ahora ({} guardias)",
+                    clave.fisica, clave.bytes, guardias_i_);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  bool RellenarV(EntradaV& e, uint32_t bytes, xenos::Endian orden, const uint8_t* datos, bool conservar) {
+    uint32_t pool = 0;
+    VkDeviceSize at = 0;
+    if (!Reservar(bytes, 4, pool, at)) {
+      ++sin_espacio_v_;
+      return false;
+    }
+    Piscina& p = piscinas_[pool];
+    CopiarVertices(TrabajoCopia{datos, p.datos + at, bytes / 4, orden, 0});
+    p.sucia = true;
+    p.ultimo_uso = fotograma_;
+    e.pool = uint8_t(pool);
+    e.offset = uint32_t(at);
+    e.generacion = p.generacion;
+    e.epoca_copia = paginas::Epoca();
+    e.epoca_vista = e.epoca_copia;
+    if (!conservar) {
+      e.suma = XXH3_64bits(datos, bytes) | 1;
+      e.hits = 0;
+    }
+    ++rellenos_v_;
+    return true;
+  }
+
+  bool RellenarI(EntradaI& e, const ClaveIndices& clave, const void* convertidos, uint32_t bytes_convertidos,
+                 const uint8_t* fuente, uint32_t vmin, uint32_t vmax, bool conservar) {
+    uint32_t pool = 0;
+    VkDeviceSize at = 0;
+    if (!Reservar(bytes_convertidos, 4, pool, at)) {
+      ++sin_espacio_i_;
+      return false;
+    }
+    Piscina& p = piscinas_[pool];
+    std::memcpy(p.datos + at, convertidos, bytes_convertidos);
+    p.sucia = true;
+    p.ultimo_uso = fotograma_;
+    e.clave = clave;
+    e.pool = uint8_t(pool);
+    e.offset = uint32_t(at);
+    e.generacion = p.generacion;
+    e.epoca_copia = paginas::Epoca();
+    e.epoca_vista = e.epoca_copia;
+    e.vmin = vmin;
+    e.vmax = vmax;
+    if (!conservar) {
+      e.suma = XXH3_64bits(fuente, clave.bytes) | 1;
+      e.hits = 0;
+    }
+    ++rellenos_i_;
+    return true;
+  }
+
+  bool Reservar(VkDeviceSize bytes, VkDeviceSize alineacion, uint32_t& pool, VkDeviceSize& offset) {
+    for (uint32_t intento = 0; intento < kPiscinas; ++intento) {
+      Piscina& p = piscinas_[actual_];
+      const VkDeviceSize inicio = (p.usado + alineacion - 1) & ~(alineacion - 1);
+      if (inicio + bytes <= p.tamano) {
+        pool = actual_;
+        offset = inicio;
+        p.usado = inicio + bytes;
+        p.ultimo_uso = fotograma_;
+        return true;
+      }
+      if (n_piscinas_ < 2) {
+        break;
+      }
+      const uint32_t otro = actual_ ^ 1;
+      Piscina& q = piscinas_[otro];
+      if ((fijadas_ >> otro) & 1u) {
+        return false;  // the deferred sky still binds a copy that lives here
+      }
+      if (fotograma_ < q.ultimo_uso + kReposo) {
+        return false;
+      }
+      // Everything copied into `q` becomes invalid: its generation moves, and the table entries carry the old one.
+      ++q.generacion;
+      if (q.generacion == 0) {
+        q.generacion = 1;  // 32 bits after 4 billion switches; a reset makes every entry a miss
+      }
+      q.usado = 0;
+      q.sucia = false;  // its old contents are discarded, not published
+      actual_ = otro;
+      ++cambios_piscina_;
+    }
+    return false;
+  }
+
+  std::array<EntradaV, kEntradas> tabla_v_{};
+  std::array<EntradaI, kEntradas> tabla_i_{};
+  Piscina* piscinas_ = nullptr;
+  uint32_t n_piscinas_ = 0;
+  uint32_t actual_ = 0;
+  uint32_t fijadas_ = 0;
+  uint64_t fotograma_ = 0;
+  bool silencio_ = false;
+
+  uint64_t consultas_v_ = 0, aciertos_v_ = 0, bytes_acierto_v_ = 0, rellenos_v_ = 0, guardias_v_ = 0,
+           sin_espacio_v_ = 0;
+  uint64_t consultas_i_ = 0, aciertos_i_ = 0, bytes_acierto_i_ = 0, rellenos_i_ = 0, guardias_i_ = 0,
+           sin_espacio_i_ = 0;
+  uint64_t prev_consultas_v_ = 0, prev_aciertos_v_ = 0, prev_bytes_v_ = 0, prev_rellenos_v_ = 0,
+           prev_guardias_v_ = 0;
+  uint64_t prev_consultas_i_ = 0, prev_aciertos_i_ = 0, prev_bytes_i_ = 0, prev_rellenos_i_ = 0,
+           prev_guardias_i_ = 0;
+  uint64_t cambios_piscina_ = 0;
+};
+
+// One runnable check of the cache's rules, at start-up: a range is seen, then filled, then hit; a change with no
+// write stamp is caught by the guard and the range stops coming from the cache; the same for indices. It uses
+// synthetic physical addresses near the top of the 512 MB (their 64 KB regions end up volatile on the guard
+// failures, so the cache simply never uses them). A failure only disables the caches: the renderer copies as
+// before.
+bool AutocomprobarCacheGeometria() {
+  auto cache = std::make_unique<CacheGeometria>();
+  CacheGeometria::Piscina piscinas[2];
+  uint8_t destino[64 * 1024] = {};
+  for (CacheGeometria::Piscina& p : piscinas) {
+    p.datos = destino;
+    p.tamano = sizeof(destino);
+    p.generacion = 1;
+  }
+  cache->Iniciar(piscinas, 2, 10);
+  cache->SilenciarAvisos(true);
+
+  bool ok = true;
+  VkBuffer bufer = VK_NULL_HANDLE;
+  VkDeviceSize offset = 0;
+  uint8_t vertices[64];
+  for (uint32_t i = 0; i < 16; ++i) {
+    const uint32_t v = 0x11223344u + i;
+    std::memcpy(vertices + i * 4, &v, 4);
+  }
+  const uint32_t fisica_v = 0x1FF00000;
+  if (cache->Vertices(fisica_v, sizeof(vertices), xenos::Endian::k8in32, vertices, bufer, offset)) {
+    ok = false;  // a range never seen cannot hit
+  }
+  if (!cache->Vertices(fisica_v, sizeof(vertices), xenos::Endian::k8in32, vertices, bufer, offset) ||
+      offset != 0) {
+    ok = false;  // the second look fills it
+  }
+  uint32_t copiado = 0;
+  std::memcpy(&copiado, destino, 4);
+  if (copiado != std::byteswap(0x11223344u)) {
+    ok = false;  // the copy kept the upload path's byte order (k8in32 swaps)
+  }
+  vertices[0] ^= 0xFF;  // changed, but no page was stamped
+  if (cache->Vertices(fisica_v, sizeof(vertices), xenos::Endian::k8in32, vertices, bufer, offset)) {
+    ok = false;  // the first hits are always checked: the guard must have caught it
+  }
+
+  uint16_t convertidos[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint8_t fuente[16];
+  std::memset(fuente, 0x22, sizeof(fuente));
+  CacheGeometria::ClaveIndices clave;
+  clave.fisica = 0x1FF10000;
+  clave.bytes = sizeof(fuente);
+  clave.cuenta = 8;
+  uint32_t vmin = 0;
+  uint32_t vmax = 0;
+  if (cache->Indices(clave, fuente, bufer, offset, vmin, vmax)) {
+    ok = false;  // never seen
+  }
+  if (!cache->AnotarIndices(clave, convertidos, sizeof(convertidos), fuente, 1, 8, bufer, offset)) {
+    ok = false;  // the second look fills it
+  }
+  if (!cache->Indices(clave, fuente, bufer, offset, vmin, vmax) || vmin != 1 || vmax != 8) {
+    ok = false;
+  }
+  fuente[0] ^= 0xFF;
+  if (cache->Indices(clave, fuente, bufer, offset, vmin, vmax)) {
+    ok = false;  // the guard must catch it
+  }
+  if (!ok) {
+    REXLOG_ERROR("[nativo] cache de geometria: la autocomprobacion FALLA; las caches quedan apagadas");
+  } else {
+    REXLOG_INFO("[nativo] cache de geometria: autocomprobacion ok (rango visto, relleno, acierto, guardia)");
+  }
+  return ok;
+}
+
 using FnCopiarImagen = void(VKAPI_PTR*)(VkCommandBuffer, VkImage, VkImageLayout, VkImage,
                                         VkImageLayout, uint32_t, const VkImageCopy*);
 
@@ -2675,6 +3213,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       if (s.bufer != VK_NULL_HANDLE) dfn_.vkDestroyBuffer(device_, s.bufer, nullptr);
       if (s.memoria != VK_NULL_HANDLE) dfn_.vkFreeMemory(device_, s.memoria, nullptr);
     }
+    DestruirPiscinasCache();
   }
 
   bool Inicializar() {
@@ -2707,6 +3246,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     if (!direccion_bufer_ || !CrearSubida() || !CrearDescriptores()) {
       return false;
     }
+    CrearPiscinasCache();  // not fatal: on failure every draw copies into the upload buffer
     // The pool is created after CrearDescriptores (where texturas_mb_max_ is read) and before CrearVacias,
     // so the three empty images can already come from it. The slabs are prewarmed here, while the game is
     // still loading: a 32 MB memset during a race would be a 10-15 ms stutter.
@@ -3118,6 +3658,11 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     bool con_indices = false;
     bool indices_de_16 = false;  // in indices16_ instead of indices_
     indices_.clear();
+    indices16_.clear();
+    indices_en_cache_ = false;
+    indices_cuenta_ = 0;
+    bufer_indices_ = subida_;
+    offset_indices_cache_ = 0;
     if (fuente == uint32_t(xenos::SourceSelect::kDMA)) {
       const uint32_t tamano = r[gr::XE_GPU_REG_VGT_DMA_SIZE];
       const auto orden = static_cast<xenos::Endian>(tamano >> 30);
@@ -3140,14 +3685,41 @@ class DibujosVulkanImpl final : public DibujosVulkan {
           (orden == xenos::Endian::k8in16 || orden == xenos::Endian::kNone)) {
         // The normal case in COD2: 16 bits without restart or offset. They are uploaded as 16 bits, with a
         // branch-free loop the compiler can vectorize.
-        indices16_.resize(cuenta);
-        uint16_t* salida = indices16_.data();
-        uint32_t minimo = 0xFFFF;
-        uint32_t maximo = 0;
-        // With hand-written NEON and its guard (IndicesDe16, cod2_nativo_indices_neon).
-        IndicesDe16(datos, cuenta, salida, orden == xenos::Endian::k8in16, minimo, maximo);
-        vmin = minimo;
-        vmax = maximo;
+        CacheGeometria::ClaveIndices clave;
+        clave.fisica = base & 0x1FFFFFFF;
+        clave.bytes = cuenta * 2;
+        clave.cuenta = cuenta;
+        clave.orden = uint8_t(orden);
+        VkBuffer bufer_cache = VK_NULL_HANDLE;
+        VkDeviceSize offset_cache = 0;
+        uint32_t vmin_cache = 0;
+        uint32_t vmax_cache = 0;
+        if (cache_indices_activo_ &&
+            cache_geometria_.Indices(clave, datos, bufer_cache, offset_cache, vmin_cache, vmax_cache)) {
+          // The converted indices and their range come from the cache: no scan, no upload.
+          vmin = vmin_cache;
+          vmax = vmax_cache;
+          indices_en_cache_ = true;
+          bufer_indices_ = bufer_cache;
+          offset_indices_cache_ = offset_cache;
+        } else {
+          indices16_.resize(cuenta);
+          uint16_t* salida = indices16_.data();
+          uint32_t minimo = 0xFFFF;
+          uint32_t maximo = 0;
+          // With hand-written NEON and its guard (IndicesDe16, cod2_nativo_indices_neon).
+          IndicesDe16(datos, cuenta, salida, orden == xenos::Endian::k8in16, minimo, maximo);
+          vmin = minimo;
+          vmax = maximo;
+          if (cache_indices_activo_ &&
+              cache_geometria_.AnotarIndices(clave, indices16_.data(), cuenta * 2, datos, minimo, maximo,
+                                             bufer_cache, offset_cache)) {
+            // It was already drawn with no write in between: it goes into the cache instead of the upload buffer.
+            indices_en_cache_ = true;
+            bufer_indices_ = bufer_cache;
+            offset_indices_cache_ = offset_cache;
+          }
+        }
         indices_de_16 = true;
       } else {
         indices_.resize(cuenta);
@@ -3203,6 +3775,11 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       }
       indices_.swap(convertidos_);
     }
+    // After the quad expansion: four input indices become six uploaded/drawn ones.
+    indices_cuenta_ = con_indices
+                          ? (indices_en_cache_ ? cuenta
+                                               : uint32_t(indices_de_16 ? indices16_.size() : indices_.size()))
+                          : 0;
     CortarSubetapa(17, t_indices_185);  // indices
     // The indices stay as they come: vkCmdDrawIndexed subtracts vmin through vertexOffset.
     const uint32_t vertices = vmax - vmin + 1;
@@ -3449,8 +4026,11 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     }
     Etapa(2, marca);
     // --- Upload buffer space ----------------------------------------------------------
+    // On a cache hit the indices are not uploaded: they already live in a persistent buffer.
     const VkDeviceSize bytes_indices =
-        indices_de_16 ? VkDeviceSize(indices16_.size()) * 2 : VkDeviceSize(indices_.size()) * 4;
+        con_indices && !indices_en_cache_
+            ? VkDeviceSize(indices_cuenta_) * (indices_de_16 ? 2 : 4)
+            : 0;
     // With a single binding the copy goes to a multiple of the stride: up to stride - 4 bytes of padding.
     const VkDeviceSize hueco_base_cero =
         vertices_base_cero_ && entrada->enlaces.size() == 1 ? VkDeviceSize(entrada->enlaces[0].zancada) : 0;
@@ -3558,10 +4138,19 @@ class DibujosVulkanImpl final : public DibujosVulkan {
         cronometrar_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
       const Origen& origen = origenes[b];
+      bufers_vertices_[b] = subida_;
       if (diag_vertices_repetidos_) {
         AnotarVerticesRepetidos(origen.direccion, origen.bytes, uint32_t(origen.orden), origen.datos);
       }
-      VkDeviceSize offset;
+      VkDeviceSize offset = 0;
+      // A persistent copy whose guest pages did not change since it was made: bind it, no read and no copy.
+      // This is asked before the in-frame dedupe: a cross-frame hit saves more than a same-frame one.
+      if (cache_vertices_activo_ &&
+          cache_geometria_.Vertices(uint32_t(origen.direccion), origen.bytes, origen.orden, origen.datos,
+                                    bufers_vertices_[b], offset)) {
+        offsets_vertices[b] = offset;
+        continue;
+      }
       // cod2_nativo_dedupe_paranoico: the content fingerprint of the range, to prove that a hit is
       // serving the bytes this draw asked for. See the cvar's comment: it is the instrument, and when
       // it fires the copy below repairs the frame.
@@ -3604,12 +4193,19 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     }
     VkDeviceSize offset_indices = 0;
     if (con_indices) {
-      Reservar(bytes_indices, 4, offset_indices);
-      bytes_indices_subidos_ += bytes_indices;
-      std::memcpy(subida_datos_ + offset_indices,
-                  indices_de_16 ? static_cast<const void*>(indices16_.data())
-                                : static_cast<const void*>(indices_.data()),
-                  size_t(bytes_indices));
+      if (indices_en_cache_) {
+        offset_indices = offset_indices_cache_;
+      } else {
+        // EnviarYEsperar (the upload-space check) can switch work slots after the indices were converted:
+        // the handle captured then would be the previous slot's buffer.
+        bufer_indices_ = subida_;
+        Reservar(bytes_indices, 4, offset_indices);
+        bytes_indices_subidos_ += bytes_indices;
+        std::memcpy(subida_datos_ + offset_indices,
+                    indices_de_16 ? static_cast<const void*>(indices16_.data())
+                                  : static_cast<const void*>(indices_.data()),
+                    size_t(bytes_indices));
+      }
     }
     // Only the registers each shader reads (EntradaShader::constantes_bytes). With the same generation, the
     // copy is reused if it already covers what this shader needs.
@@ -4047,8 +4643,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
        * Both are cheap to check and both belong to the dome, not to the shader. If the counter still said
        * more than one per frame, nothing is deferred: there is a guard below.
        */
-      const uint32_t indices_dibujo =
-          uint32_t(indices_de_16 ? indices16_.size() : indices_.size());
+      const uint32_t indices_dibujo = indices_cuenta_;
       const bool geometria_de_domo = indices_dibujo == kIndicesDomoCielo;
       const bool primero_del_pase = dibujos_en_pase_ == 0;
       /* The full criterion, without the cvar or the guard: what is measured during the test. */
@@ -4109,6 +4704,8 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       CieloAplazado& c = cielo_;
       c.pipeline = pipeline;
       c.bufer = subida_;
+      c.bufers_vertices = bufers_vertices_;
+      c.bufer_indices = bufer_indices_;
       c.usa_ubo = usar_ubo_;
       c.push[0] = subida_direccion_ + constantes_vs_offset_;
       c.push[1] = subida_direccion_ + constantes_ps_offset_;
@@ -4125,11 +4722,27 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       c.con_estencil = claves[4] != 0;
       c.stencil[0] = stencil_frente;
       c.stencil[1] = stencil_dorso;
+      {
+        // Pools the sky's bindings live in are not reset until the sky is emitted (or lost). Both are pinned:
+        // the vertex range and the index range may have landed in different pools.
+        for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
+          for (uint32_t i = 0; i < CacheGeometria::kPiscinas; ++i) {
+            if (bufers_vertices_[b] == piscinas_cache_[i].bufer) {
+              cache_geometria_.FijarPiscina(i);
+            }
+          }
+        }
+        for (uint32_t i = 0; i < CacheGeometria::kPiscinas; ++i) {
+          if (bufer_indices_ == piscinas_cache_[i].bufer) {
+            cache_geometria_.FijarPiscina(i);
+          }
+        }
+      }
       c.n_enlaces = uint32_t(entrada->enlaces.size());
       c.offsets_vertices = offsets_vertices;
       c.con_indices = con_indices;
       c.indices_de_16 = indices_de_16;
-      c.indices = uint32_t(indices_de_16 ? indices16_.size() : indices_.size());
+      c.indices = indices_cuenta_;
       c.primer_indice = uint32_t(offset_indices / (indices_de_16 ? 2 : 4));
       c.vmin = vmin;
       c.cuenta = cuenta;
@@ -4247,6 +4860,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     if (!grabado) {
       stencil_grabado_valido_ = false;
       tipo_indices_grabado_ = VK_INDEX_TYPE_MAX_ENUM;
+      bufer_indices_grabado_ = VK_NULL_HANDLE;
     }
     if (claves[4]) {
       const uint32_t frente = stencil_frente;  // computed before the recording block
@@ -4274,7 +4888,16 @@ class DibujosVulkanImpl final : public DibujosVulkan {
      */
     bool base_cero = false;
     uint32_t primer_vertice = 0;  // offset / stride: where the copy starts, in vertices
-    if (vertices_base_cero_ && entrada->enlaces.size() == 1) {
+    // The base-zero path binds the upload buffer at 0 for the whole draw; a persistent cache binding would point
+    // into another buffer, so that draw binds normally.
+    bool todos_en_subida = true;
+    for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
+      if (bufers_vertices_[b] != subida_) {
+        todos_en_subida = false;
+        break;
+      }
+    }
+    if (vertices_base_cero_ && entrada->enlaces.size() == 1 && todos_en_subida) {
       const VkDeviceSize zancada = entrada->enlaces[0].zancada;
       if (offsets_vertices[0] % zancada == 0) {
         base_cero = ComprobarBaseCero(offsets_vertices[0], zancada, origenes[0].bytes, vmin, primer_vertice);
@@ -4285,12 +4908,6 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       ++base_cero_varios_enlaces_;
     }
     if (!entrada->enlaces.empty()) {
-      // 16 identical pointers were filled in on every draw to bind one or two. It is filled when the upload
-      // buffer changes (once per work slot), not 2,345 times per frame.
-      if (bufers_vertices_[0] != subida_) {
-        bufers_vertices_.fill(subida_);
-        enlaces_grabados_ = 0;  // the buffer changed: earlier bindings are stale
-      }
       /*
        * And do not bind again if it is exactly what is already bound.
        *
@@ -4305,7 +4922,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       const uint32_t n_enlaces = uint32_t(entrada->enlaces.size());
       bool igual = n_enlaces == enlaces_grabados_;
       for (uint32_t i = 0; igual && i < n_enlaces; ++i) {
-        igual = a_enlazar[i] == offsets_grabados_[i];
+        igual = a_enlazar[i] == offsets_grabados_[i] && bufers_vertices_[i] == bufers_grabados_[i];
       }
       if (!igual) {
         COD2_SUB(8, dfn_.vkCmdBindVertexBuffers(cmd, 0, n_enlaces, bufers_vertices_.data(), a_enlazar));
@@ -4313,6 +4930,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
         enlaces_grabados_ = n_enlaces;
         for (uint32_t i = 0; i < n_enlaces; ++i) {
           offsets_grabados_[i] = a_enlazar[i];
+          bufers_grabados_[i] = bufers_vertices_[i];
         }
       } else {
         ++enlaces_ahorrados_;
@@ -4381,8 +4999,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     // Draws and triangles per render target type (same classification as the GPU time).
     {
       const uint32_t categoria = CategoriaDeDestino(pitch, claves);
-      const uint32_t vertices_dibujo = con_indices ? uint32_t(indices_de_16 ? indices16_.size() : indices_.size())
-                                                   : cuenta;
+      const uint32_t vertices_dibujo = con_indices ? indices_cuenta_ : cuenta;
       ++dibujos_por_categoria_[categoria];
       triangulos_por_categoria_[categoria] += vertices_dibujo / 3;
     }
@@ -4421,17 +5038,19 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       }
     }
     if (con_indices) {
-      // The upload buffer is bound once per index type and each draw uses firstIndex.
+      // The buffer is bound again when its type or its buffer changes: a draw whose indices come from the cache
+      // binds the persistent pool, the others the upload buffer.
       const VkIndexType tipo_indices = indices_de_16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-      if (tipo_indices != tipo_indices_grabado_) {
-        COD2_SUB(9, dfn_.vkCmdBindIndexBuffer(cmd, subida_, 0, tipo_indices));
+      if (tipo_indices != tipo_indices_grabado_ || bufer_indices_ != bufer_indices_grabado_) {
+        COD2_SUB(9, dfn_.vkCmdBindIndexBuffer(cmd, bufer_indices_, 0, tipo_indices));
         tipo_indices_grabado_ = tipo_indices;
+        bufer_indices_grabado_ = bufer_indices_;
       }
       // On the base-zero path, vertexOffset also carries where the copy starts (in vertices).
       const int32_t desplazamiento_vertices =
           base_cero ? int32_t(int64_t(primer_vertice) - int64_t(vmin)) : -int32_t(vmin);
-      COD2_SUB(10, dfn_.vkCmdDrawIndexed(cmd, uint32_t(indices_de_16 ? indices16_.size() : indices_.size()),
-                                          1, uint32_t(offset_indices / (indices_de_16 ? 2 : 4)),
+      COD2_SUB(10, dfn_.vkCmdDrawIndexed(cmd, indices_cuenta_, 1,
+                                          uint32_t(offset_indices / (indices_de_16 ? 2 : 4)),
                                           desplazamiento_vertices, 0));
     } else {
       COD2_SUB(10, dfn_.vkCmdDraw(cmd, cuenta, 1, base_cero ? primer_vertice : 0, 0));  // firstVertex
@@ -4506,16 +5125,14 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       dfn_.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, (c.stencil[1] >> 16) & 0xFF);
     }
     if (c.n_enlaces) {
-      std::array<VkBuffer, 16> bufers{};
-      bufers.fill(c.bufer);
-      dfn_.vkCmdBindVertexBuffers(cmd, 0, c.n_enlaces, bufers.data(), c.offsets_vertices.data());
+      dfn_.vkCmdBindVertexBuffers(cmd, 0, c.n_enlaces, c.bufers_vertices.data(), c.offsets_vertices.data());
     }
     const uint32_t consulta = !diag_estadisticas_dibujo_
                                   ? UINT32_MAX
                                   : contexto_->EmpezarEstadisticasDibujo(c.ps_mas_uno, c.categoria);
     if (c.con_indices) {
       const VkIndexType tipo = c.indices_de_16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-      dfn_.vkCmdBindIndexBuffer(cmd, c.bufer, 0, tipo);
+      dfn_.vkCmdBindIndexBuffer(cmd, c.bufer_indices, 0, tipo);
       dfn_.vkCmdDrawIndexed(cmd, c.indices, 1, c.primer_indice, -int32_t(c.vmin), 0);
     } else {
       dfn_.vkCmdDraw(cmd, c.cuenta, 1, 0, 0);
@@ -4531,6 +5148,8 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     enlaces_grabados_ = 0;
     stencil_grabado_valido_ = false;
     tipo_indices_grabado_ = VK_INDEX_TYPE_MAX_ENUM;
+    bufer_indices_grabado_ = VK_NULL_HANDLE;
+    cache_geometria_.SoltarPiscina();
   }
 
   // Adds the time since the mark to the stage and moves the mark to now.
@@ -5471,6 +6090,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       if (cielo_pendiente_) {
         cielo_pendiente_ = false;
         ++cielo_perdidos_;
+        cache_geometria_.SoltarPiscina();
       }
       // As soon as the shadow pass closes, submit to the GPU. Once per frame: the flag keeps reopened passes
       // from submitting again. EnviarYEsperar submits and keeps recording in the next slot; it waits for
@@ -5504,6 +6124,14 @@ class DibujosVulkanImpl final : public DibujosVulkan {
       rex::ui::vulkan::util::FlushMappedMemoryRange(dispositivo_, compartidas_memoria_, compartidas_tipo_, 0,
                                                     compartidas_tamano_real_, compartidas_usado_);
       compartidas_bytes_publicados_ += compartidas_usado_;
+    }
+    for (CacheGeometria::Piscina& p : piscinas_cache_) {
+      if (p.datos && p.sucia && p.usado) {
+        if (!p.coherente) {
+          rex::ui::vulkan::util::FlushMappedMemoryRange(dispositivo_, p.memoria, p.tipo, 0, p.tamano, p.usado);
+        }
+        p.sucia = false;
+      }
     }
   }
 
@@ -5597,6 +6225,17 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     // The upload buffer is reset here, so the recorded offsets are no longer valid. This also covers
     // EnviarYEsperar, which goes through here.
     dedupe_.NuevoFotograma(fotograma_);
+    // A new epoch of the write stamps, and the geometry cache's clock (a pool rests kReposo submissions).
+    cod2::paginas::SiguienteEpoca();
+    cache_geometria_.NuevoFotograma(fotograma_);
+    {
+      const auto ahora = std::chrono::steady_clock::now();
+      if (cache_informe_ == std::chrono::steady_clock::time_point{} ||
+          ahora - cache_informe_ >= std::chrono::seconds(10)) {
+        cache_geometria_.Informe();
+        cache_informe_ = ahora;
+      }
+    }
     enviado_tras_sombras_ = false;  // the post-shadow submission is once per frame
     /*
      * Diagnostic cvars are read once per frame, not per draw.
@@ -8601,6 +9240,98 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     CrearCompartidasAparte();
     UsarRanura(0);
     return true;
+  }
+
+  void DestruirPiscinasCache() {
+    for (CacheGeometria::Piscina& p : piscinas_cache_) {
+      if (p.datos) dfn_.vkUnmapMemory(device_, p.memoria);
+      if (p.bufer != VK_NULL_HANDLE) dfn_.vkDestroyBuffer(device_, p.bufer, nullptr);
+      if (p.memoria != VK_NULL_HANDLE) dfn_.vkFreeMemory(device_, p.memoria, nullptr);
+      p = CacheGeometria::Piscina{};
+    }
+    // Do not build a CacheGeometria temporary here: its 16K-entry tables would land on the thread stack.
+    cache_geometria_.Iniciar(nullptr, 0, fotograma_);
+    cache_vertices_activo_ = false;
+    cache_indices_activo_ = false;
+    cod2::paginas::Activar(false);
+  }
+
+  // Two buffers of cod2_nativo_cache_vertices_mb each, in a host-visible memory type: the ring writes a range once
+  // and the GPU reads it from there for as long as its guest pages are not stamped. Failure is not fatal: the
+  // caches stay off and every draw copies into the upload buffer as before.
+  void CrearPiscinasCache() {
+    cache_vertices_activo_ = REXCVAR_GET(cod2_nativo_cache_vertices);
+    cache_indices_activo_ = REXCVAR_GET(cod2_nativo_cache_indices);
+    if (!cache_vertices_activo_ && !cache_indices_activo_) {
+      cod2::paginas::Activar(false);
+      REXLOG_INFO("[nativo] cache de geometria: apagada (cod2_nativo_cache_vertices = {}, cod2_nativo_cache_indices = {})",
+                  cache_vertices_activo_, cache_indices_activo_);
+      return;
+    }
+    const VkDeviceSize mb =
+        VkDeviceSize(std::max<int32_t>(8, REXCVAR_GET(cod2_nativo_cache_vertices_mb))) << 20;
+    const auto& tipos = dispositivo_->memory_types();
+    for (uint32_t i = 0; i < CacheGeometria::kPiscinas; ++i) {
+      CacheGeometria::Piscina& p = piscinas_cache_[i];
+      VkBufferCreateInfo info{};
+      info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+      info.size = mb;
+      info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+      info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      if (dfn_.vkCreateBuffer(device_, &info, nullptr, &p.bufer) != VK_SUCCESS) {
+        REXLOG_WARN("[nativo] cache de geometria: no se pudo crear la piscina {}; se copia cada dibujo", i);
+        DestruirPiscinasCache();
+        return;
+      }
+      VkMemoryRequirements requisitos;
+      dfn_.vkGetBufferMemoryRequirements(device_, p.bufer, &requisitos);
+      uint32_t tipo = subida_tipo_;
+      bool coherente = subida_coherente_;
+      if (tipo == UINT32_MAX || !((requisitos.memoryTypeBits >> tipo) & 1)) {
+        if (!rex::bit_scan_forward(requisitos.memoryTypeBits & tipos.host_visible & tipos.host_coherent, &tipo)) {
+          if (!rex::bit_scan_forward(requisitos.memoryTypeBits & tipos.host_visible, &tipo)) {
+            REXLOG_WARN("[nativo] cache de geometria: no hay memoria visible para la piscina {}; se copia cada dibujo", i);
+            DestruirPiscinasCache();
+            return;
+          }
+        }
+        coherente = (tipos.host_coherent >> tipo) & 1;
+      }
+      VkMemoryAllocateInfo reserva{};
+      reserva.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+      reserva.allocationSize = requisitos.size;
+      reserva.memoryTypeIndex = tipo;
+      void* mapeado = nullptr;
+      if (dfn_.vkAllocateMemory(device_, &reserva, nullptr, &p.memoria) != VK_SUCCESS ||
+          dfn_.vkBindBufferMemory(device_, p.bufer, p.memoria, 0) != VK_SUCCESS ||
+          dfn_.vkMapMemory(device_, p.memoria, 0, VK_WHOLE_SIZE, 0, &mapeado) != VK_SUCCESS) {
+        REXLOG_WARN("[nativo] cache de geometria: no se pudo reservar o mapear la piscina {}; se copia cada dibujo", i);
+        DestruirPiscinasCache();
+        return;
+      }
+      p.datos = static_cast<uint8_t*>(mapeado);
+      // The buffer's valid range is `mb`; the allocation may be larger (alignment) and is only what gets flushed.
+      p.tamano = mb;
+      p.usado = 0;
+      p.generacion = 1;
+      p.tipo = tipo;
+      p.coherente = coherente;
+      p.sucia = false;
+      p.ultimo_uso = 0;
+    }
+    if (!AutocomprobarCacheGeometria()) {
+      DestruirPiscinasCache();  // unmaps and frees what was created; the flags go false
+      return;
+    }
+    cache_geometria_.Iniciar(piscinas_cache_.data(), CacheGeometria::kPiscinas, fotograma_);
+    cod2::paginas::Activar(true);
+    REXLOG_INFO("[nativo] cache de geometria: dos piscinas de {:.1f} MB ({} MB pedidos), memoria tipo {} ({}, {}); "
+                "vertices {}, indices {}",
+                double(piscinas_cache_[0].tamano) / 1048576.0, REXCVAR_GET(cod2_nativo_cache_vertices_mb),
+                piscinas_cache_[0].tipo,
+                ((tipos.host_cached >> piscinas_cache_[0].tipo) & 1) ? "con cache de CPU" : "sin cache de CPU",
+                piscinas_cache_[0].coherente ? "coherente, sin publicar" : "se publica antes de enviar",
+                cache_vertices_activo_, cache_indices_activo_);
   }
 
   // A small CPU-cached buffer per slot, only for the shared constants. If anything fails, it continues as
@@ -13165,6 +13896,16 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   bool subida_coherente_ = false;
   uint64_t epoca_subida_ = 0;
   uint64_t fotograma_ = 0;
+  // Persistent geometry copies (see CacheGeometria). The pools use the upload memory type when it supports them.
+  std::array<CacheGeometria::Piscina, CacheGeometria::kPiscinas> piscinas_cache_{};
+  CacheGeometria cache_geometria_;
+  bool cache_vertices_activo_ = false;
+  bool cache_indices_activo_ = false;
+  std::chrono::steady_clock::time_point cache_informe_{};
+  VkBuffer bufer_indices_ = VK_NULL_HANDLE;
+  VkDeviceSize offset_indices_cache_ = 0;
+  bool indices_en_cache_ = false;
+  uint32_t indices_cuenta_ = 0;
   // Fast untiling and its guard (see LeerNivel).
   static constexpr uint32_t kNivelesAComprobar = 200;  // it used to be 2000
   static constexpr uint32_t kComprobarUnaDeCada = 64;   // after the first ones, by sampling
@@ -13703,6 +14444,8 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     uint32_t stencil[2] = {};          // RB_STENCILREFMASK for front and back
     uint32_t n_enlaces = 0;
     std::array<VkDeviceSize, 16> offsets_vertices{};
+    std::array<VkBuffer, 16> bufers_vertices{};
+    VkBuffer bufer_indices = VK_NULL_HANDLE;
     bool con_indices = false;
     bool indices_de_16 = false;
     uint32_t indices = 0;
@@ -13762,7 +14505,9 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   uint64_t cielo_posicion_max_ = 0;
   // The last binding made with vkCmdBindVertexBuffers, so it is not repeated.
   std::array<VkDeviceSize, 16> offsets_grabados_{};
+  std::array<VkBuffer, 16> bufers_grabados_{};
   uint32_t enlaces_grabados_ = 0;
+  VkBuffer bufer_indices_grabado_ = VK_NULL_HANDLE;
   uint64_t enlaces_ahorrados_ = 0;
   // cod2_nativo_vertices_base_cero (see the cvar) and its guard.
   bool vertices_base_cero_ = true;           // the cvar, read once per frame (UsarRanura)

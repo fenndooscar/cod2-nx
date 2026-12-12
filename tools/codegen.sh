@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the code generator on one edition tree and the two steps the build depends on.
+# Runs the code generator on one edition tree and the steps the build depends on.
 #
 #   REXGLUE=sdk/out/win-amd64/rexglue.exe tools/codegen.sh app
 #   REXGLUE=sdk/out/win-amd64/rexglue.exe tools/codegen.sh app_usa app_usa/enganchadas.txt app_usa/tabla.tsv
@@ -35,6 +35,10 @@ if [ -n "${2:-}" ]; then
 else
   "$PY" tools/llamadas_directas.py --gen "$APP/generated/default"
 fi
+echo "== guest barriers"
+# REX_GUEST_BARRIER() after every label and ordering instruction (src/cod2_memoria_invitado.h). Empty
+# without COD2_GUEST_MEMORY_PLAIN, and required with it: tools/build.ps1 checks it before building.
+"$PY" tools/barreras_invitado.py --gen "$APP/generated/default"
 echo "== literal copies"
 # Only for the native replacements that compare themselves against a copy of the original. Call of Duty 2
 # has none yet: tools/copia_literal.py holds Need for Speed: Most Wanted's addresses and fails on this

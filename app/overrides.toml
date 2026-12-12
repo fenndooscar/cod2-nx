@@ -100,6 +100,34 @@
 setjmp_address  = 0x8229F930
 longjmp_address = 0x8229BF80
 
+# ----------------------------------------------------------------------------
+#  mfmsr / mtmsrd: no global lock (ROOT KEY - must stay above [functions]).
+#
+#  The game wraps every lwarx/stwcx. loop in "mfmsr rX; mtmsrd r13,1 ... mtmsrd rX,1".
+#  The generator turns that pair into REX_ENTER/LEAVE_GLOBAL_LOCK, one recursive mutex
+#  shared by every thread, plus a seq_cst fence on each side. On the 360 "interrupts
+#  off" never excluded the other cores, and the CAS itself (lwarx/stwcx.) is what makes
+#  the loop atomic, so the pair is a no-op for the loop's meaning.
+#
+#  CoD2 evidence, from this game's generated code (not inherited):
+#    - 184 mfmsr regions in 97 functions, and 389 mtmsrd: 184 enters (r13) and 205
+#      leaves. 184 leaves are the straight-line close; 21 are alternate exits of the
+#      same section (their path holds only the CAS store and two branches);
+#    - every leave matches the region's saved register and has its r13 enter before
+#      it and at least one lwarx/ldarx + stwcx./stdcx. inside (checked: 0 failures);
+#    - inside the straight-line region there is only the CAS and address or compare
+#      arithmetic (addi/add/or/cmpw/cmpd/bne) - no calls, no other stores;
+#    - the register that saves the MSR value is never read or written inside the region,
+#      only by the leaves.
+#  That is the same rule mw2nx used for its 330 sites (mw2mp/overrides.toml).
+#
+#  Measured on MW2: matches went from about 30 to about 50 FPS (its threads spent
+#  60-84 % of their samples in mutexLock). CoD2's own A/B has not been run: the console
+#  profile's hot list has mutexLock at #91 and one of these functions (sub_82380340)
+#  at #103. Turn it off here and regenerate to compare.
+# ----------------------------------------------------------------------------
+skip_msr = true
+
 [functions]
 
 # Functions with a REX_HOOK_RAW hook that reads non-volatile registers of its caller. With
@@ -282,9 +310,13 @@ longjmp_address = 0x8229BF80
 #  the codegen and can mask real runtime bugs.
 #  Suggested order: cr_as_local (the biggest gain in branch-heavy code),
 #  then xer, ctr, non_volatile, skip_lr.
+#
+#  These are ROOT KEYS. Uncommented here they would belong to [functions], the
+#  codegen would not read them and would not complain. skip_msr is already set at
+#  the top of this file, after the setjmp block; the rest go next to it.
 # ----------------------------------------------------------------------------
 # skip_lr                      = false
-# skip_msr                     = false
+# (skip_msr is a root key at the top: true, 184 pure CAS regions)
 # ctr_as_local                 = false
 # xer_as_local                 = false
 # cr_as_local                  = false

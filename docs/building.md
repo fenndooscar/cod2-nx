@@ -104,15 +104,18 @@ variables, shared by the pieces of a split function (`share_registers`, see [too
 REXGLUE=sdk/out/win-amd64/rexglue.exe tools/codegen.sh app
 ```
 
-This does three things:
+This does the following:
 
 1. It runs the code generator with the settings in `app/cod2_manifest.toml`. The C++ goes to `app/generated/default`,
    which git ignores because it is made from the game.
 2. It runs `tools/llamadas_directas.py` ("direct calls"). It turns calls between translated functions into direct C++
    calls, so that LTO can optimize across files.
-3. It runs `tools/copia_literal.py` ("literal copy"). It writes `app/src/copias_literales/`: exact copies of five game
-   functions. The [guards](glossary.md#guard) of their native replacements compare against them (see
-   [native-renderer.md](native-renderer.md)).
+3. It runs `tools/barreras_invitado.py` ("guest barriers"). It puts `REX_GUEST_BARRIER()` after every label and every
+   ordering instruction. The line is empty unless the build enables plain guest loads and stores, and with them it is
+   what keeps the translated code ordered (see [toolchain.md](toolchain.md#guest-memory-volatile-or-plain)).
+4. It runs `tools/copia_literal.py` ("literal copy") when a source asks for the copies. It writes
+   `app/src/copias_literales/`: exact copies of five game functions. The [guards](glossary.md#guard) of their native
+   replacements compare against them (see [native-renderer.md](native-renderer.md)).
 
 Then check the declarations, before building anything:
 
@@ -145,9 +148,15 @@ cmake -S app -B app/out/sw8 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE=$PWD/tools/switch/cmake/switch-devkitA64.cmake \
   -DREXSDK_DIR=$PWD/sdk \
   -DREXGLUE_SWITCH_NVK_SDK=/path/to/mesa-sdk/opt/devkitpro/portlibs/switch \
-  -DCOD2_PGO= -DCOD2_BUILD_LAUNCHER=OFF
+  -DCOD2_PGO= -DCOD2_GUEST_MEMORY_PLAIN=ON -DCOD2_BUILD_LAUNCHER=OFF
+python tools/barreras_invitado.py --check
 cmake --build app/out/sw8 -j 4
 ```
+
+`tools/build.ps1` passes `-DCOD2_GUEST_MEMORY_PLAIN=ON` by default and runs the barrier check itself; set
+`COD2_GUEST_MEMORY_PLAIN=0` in the environment for the volatile A/B (an explicit `-DCOD2_GUEST_MEMORY_PLAIN` on an
+existing cache is overwritten on the next `build.ps1` run). Plain guest memory without the barrier lines is a data
+race the guest cannot see, which is why the check is before the compile.
 
 The toolchain file path has to be absolute: CMake reads a relative `CMAKE_TOOLCHAIN_FILE` from the build folder, not
 from where you run the command. On Windows use `$PWD` from Git Bash, or the full path from PowerShell.

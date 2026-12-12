@@ -21,6 +21,11 @@ set(COD2_SOURCES
     # The game's own console, in the log (cvar cod2_consola, off by default). Works on both platforms:
     # the sink it replaces is the game's, not the runtime's.
     src/cod2_consola.cpp
+    # CoD2's own forward-copy and memset CRT entries, preserving the raw guest return pointer.
+    src/cod2_crt_nativo.cpp
+    # Write stamps for guest physical memory: what lets the renderer keep persistent GPU copies of geometry
+    # without reading the bytes again. Fed by the CRT hooks above; see src/cod2_paginas_escritura.h.
+    src/cod2_paginas_escritura.cpp
     # Profile dump of the instrumented build for PGO (COD2_PGO=generar; empty otherwise).
     src/cod2_pgo.cpp
     # The console profile the game never asks for itself: 460.8 MHz of GPU in handheld through apm
@@ -124,6 +129,20 @@ endif()
 # src/cod2_app.h sets gpu_plugin=xenos by default, so the --gpu_plugin argument is not needed; it can
 # still be passed to change it.
 rexglue_setup_target(cod2 GPU_PLUGINS xenos)
+
+# Guest loads and stores in the generated code. The code generator makes them volatile; with
+# COD2_GUEST_MEMORY_PLAIN they are ordinary may_alias accesses and tools/barreras_invitado.py's
+# REX_GUEST_BARRIER() lines keep them ordered (src/cod2_memoria_invitado.h explains both). The header
+# is always part of the generated code's PCH so that the macro exists either way; the option only
+# changes the macros. tools/build.ps1 passes ON unless COD2_GUEST_MEMORY_PLAIN=0 is in the environment.
+option(COD2_GUEST_MEMORY_PLAIN "Generated code: plain guest loads and stores, with compiler barriers" OFF)
+if(TARGET cod2_recomp)
+    target_precompile_headers(cod2_recomp PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/cod2_memoria_invitado.h")
+    if(COD2_GUEST_MEMORY_PLAIN)
+        target_compile_definitions(cod2_recomp PRIVATE COD2_GUEST_MEMORY_PLAIN=1)
+    endif()
+endif()
 
 # FFmpeg: src/cod2_video_bink.cpp decodes the game's Bink cutscenes with it. The runtime links libavcodec for its own
 # audio decoder, but privately, so the include path and the library do not reach this target on their own. Both come
