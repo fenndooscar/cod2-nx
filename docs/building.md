@@ -10,8 +10,9 @@ The steps, in order: get the missing libraries, extract the game, build the grap
 generator, translate the game to C++, build the NRO, build the shader library, and copy everything to the SD card.
 Each step says what to do and why. If a word is new to you, it is in the [glossary](glossary.md).
 
-Everything was done on Windows 10/11 (64-bit). The scripts are PowerShell, bash (Git Bash or MSYS2) and Python. Only
-the driver build is tied to Windows; other systems should work, but nobody has tried them.
+Everything was first done on Windows 10/11 (64-bit). The scripts are PowerShell, bash (Git Bash or MSYS2) and Python.
+The whole chain has since been run on macOS on Apple silicon too; see [On macOS](#on-macos) for the commands, which
+replace the PowerShell scripts and the MSYS2 driver build.
 
 ## What you need
 
@@ -35,6 +36,31 @@ Only if you need them:
 - The Vulkan SDK (for its DXC and spirv-val tools) and MinGW g++, to build the shader library on your PC instead of in
   the installer page.
 - Emscripten, to rebuild the tools that the installer page runs in the browser (`shaders/wasm/`).
+
+## On macOS
+
+Verified on macOS (Apple silicon) with Apple clang 21, CMake 4.4, Ninja 1.13, devkitPro (devkitA64 16.1) in
+`/opt/devkitpro`, Docker Desktop and the Vulkan SDK 1.4.363.1 in `~/VulkanSDK`. The steps are the same as below; only
+the commands change. Python is `python3` there, so pass `PYTHON=python3` where a script runs Python.
+
+```sh
+python3 tools/fetch_thirdparty.py                                   # 1
+python3 tools/fase1_extraer.py path/to/COD2.iso -o assets/game_root # 2
+mesa/build_mesa_docker.sh                                           # 3, writes mesa/sdk
+cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build out/host --target rexglue                             # 4, writes sdk/out/mac-arm64/rexglue
+PYTHON=python3 REXGLUE=sdk/out/mac-arm64/rexglue bash tools/codegen.sh app   # 5
+tools/build_mac.sh                                                  # 6, app/out/sw8/cod2.nro
+shaders/cod2_regenerar_biblioteca.sh                                # 7, app/out/sw8/cod2_shaders.nfsp
+```
+
+Step 3 does not use `build-unified.sh`, which only runs under MSYS2: `mesa/build_mesa_docker.sh` runs mesa-switch's
+own Docker build (`build-switch.sh`) and then fixes two things that only show at the NRO link. Its header explains
+both. Step 7 needs `MESA` pointing at the mesa-switch tree if it is not `mesa/mesa-switch`.
+
+The SD card is copied by hand (step 8): the layout is the one below, with `COPYFILE_DISABLE=1` so macOS writes no
+`._*` files next to each game file.
 
 ## 1. Get the missing libraries
 

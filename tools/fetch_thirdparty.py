@@ -42,16 +42,23 @@ def main():
         copied = kept = 0
         for dirpath, dirnames, filenames in os.walk(source):
             dirnames[:] = [d for d in dirnames if d != '.git']
-            for name in filenames:
+            # On macOS and Linux Git checks symbolic links out as real links. os.walk lists a link to a directory
+            # among dirnames without entering it, and copy2 follows a link to a target that may not exist
+            # (MoltenVK/include/vk_video), so links are recreated as links. On Windows they are text files and
+            # go through the ordinary copy, then the pass below.
+            for name in [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))] + filenames:
                 if name == '.git':
                     continue
                 src = os.path.join(dirpath, name)
                 dst = os.path.join(target, os.path.relpath(src, source))
-                if os.path.exists(dst):
+                if os.path.lexists(dst):
                     kept += 1
                     continue
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
+                if os.path.islink(src):
+                    os.symlink(os.readlink(src), dst)
+                else:
+                    shutil.copy2(src, dst)
                 copied += 1
 
         # sdk/thirdparty/CMakeLists.txt refuses to configure unless every vendored library has a .git entry, the

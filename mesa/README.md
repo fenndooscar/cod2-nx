@@ -9,6 +9,9 @@
 - This port adds its own changes on top. They are all in one file of this folder: `mesa-switch-cod2.patch`.
 - Building Mesa gives a library, `libvulkan.a`, and the NRO includes it.
 
+On macOS or Linux, `build_mesa_docker.sh` in this folder builds the same SDK with Docker instead, through mesa-switch's
+`build-switch.sh`. Its header says what it does differently and why.
+
 ## What you have to install first
 
 `build-unified.sh` refuses to start unless `MSYSTEM` is set (it has to be run from an MSYS2 shell, not from Git Bash or

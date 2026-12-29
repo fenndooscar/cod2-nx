@@ -35,6 +35,10 @@
 #include <libgen.h>
 #include <pwd.h>
 
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
+
 // macOS off_t is 64-bit with no *64 large-file variants; Linux keeps the
 // explicit *64 forms for legacy 32-bit off_t distributions.
 #if defined(__APPLE__) || defined(__SWITCH__)
@@ -309,8 +313,81 @@ bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   return false;
 }
 
+#if defined(__SWITCH__)
+/*
+ * The directory listing through Horizon's own call, without a stat per file.
+ *
+ * The readdir path below stats every child to get its size and times. On the console's SD that stat costs
+ * about a third of a second: Call of Duty 4 on this SDK took 849 s to mount 2,596 files, 840 of them for
+ * the 2,480 under one folder. Call of Duty 2's game_root has 20,239 entries (battlechatter/ alone is
+ * 16,510, up to 1,014 per folder), which at that rate is a mount of half an hour or more before the first
+ * frame. fsDirRead returns name, type and size in batches, which is everything HostPathEntry uses except
+ * the times; those are taken once from the folder itself.
+ *
+ * Returns false when the path is not on a libnx device (or the call fails), and the caller falls back to
+ * readdir.
+ */
+static bool ListFilesHorizon(const std::filesystem::path& path, std::vector<FileInfo>& result) {
+  FsFileSystem* fs = nullptr;
+  char fs_path[FS_MAX_PATH];
+  if (fsdevTranslatePath(path.c_str(), &fs, fs_path) == -1 || !fs) {
+    return false;
+  }
+  FsDir dir;
+  if (R_FAILED(fsFsOpenDirectory(fs, fs_path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir))) {
+    return false;
+  }
+  struct stat dir_st = {};
+  stat(path.c_str(), &dir_st);
+  const uint64_t create = convertUnixtimeToWinFiletime(dir_st.st_ctime);
+  const uint64_t access = convertUnixtimeToWinFiletime(dir_st.st_atime);
+  const uint64_t write = convertUnixtimeToWinFiletime(dir_st.st_mtime);
+
+  std::vector<FsDirectoryEntry> batch(256);
+  bool ok = true;
+  for (;;) {
+    s64 count = 0;
+    if (R_FAILED(fsDirRead(&dir, &count, batch.size(), batch.data()))) {
+      ok = false;
+      break;
+    }
+    if (count <= 0) {
+      break;
+    }
+    for (s64 i = 0; i < count; ++i) {
+      const FsDirectoryEntry& e = batch[i];
+      FileInfo info;
+      info.name = e.name;
+      info.path = path;
+      info.create_timestamp = create;
+      info.access_timestamp = access;
+      info.write_timestamp = write;
+      if (e.type == FsDirEntryType_Dir) {
+        info.type = FileInfo::Type::kDirectory;
+        info.total_size = 0;
+      } else {
+        info.type = FileInfo::Type::kFile;
+        info.total_size = e.file_size;
+      }
+      result.push_back(std::move(info));
+    }
+  }
+  fsDirClose(&dir);
+  if (!ok) {
+    result.clear();
+  }
+  return ok;
+}
+#endif
+
 std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
   std::vector<FileInfo> result;
+
+#if defined(__SWITCH__)
+  if (ListFilesHorizon(path, result)) {
+    return result;
+  }
+#endif
 
   DIR* dir = opendir(path.c_str());
   if (!dir) {
